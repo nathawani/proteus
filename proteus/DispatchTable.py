@@ -145,7 +145,10 @@ def _scalar_transport(cell, role, module, name, coefficients, stabilization, ext
     }
 
 
-_SUPG = {"options": ["SUPG"], "default": "SUPG",
+# lag_fixed: the kernel's tau takes the advective velocity of the current time level whatever lag is requested (its
+# SubgridError class is a placeholder, or takes no lag); a spec that states lagged: true is refused, not dropped.
+# lag_reason (optional) replaces the generic reason in the refusal (no cell sets one now: RDLS lags, see its entry).
+_SUPG = {"options": ["SUPG"], "default": "SUPG", "lag_fixed": False,
          "shock_capturing": {"factor": 0.5, "lag": True, "sc_uref": 1.0, "sc_beta": 1.5}}
 
 CELLS = [
@@ -179,6 +182,12 @@ CELLS = [
                                     "entropy_viscosity": {"ARTIFICIAL_VISCOSITY": 2, "USE_SUPG": 0},
                                     "residual_shock_capturing": {"ARTIFICIAL_VISCOSITY": 1, "USE_SUPG": 0},
                                     "SUPG": {"ARTIFICIAL_VISCOSITY": 0, "USE_SUPG": 1}},
+                          # the kernel's tau and adjoint take q_velocity_sge = velocityStar, the extrapolation of the
+                          # previous levels set by preStep (RANS3PF.Coefficients), whatever the SubgridError's lag is:
+                          # lagged: true is what it does, lagged: false it cannot
+                          "lag_fixed": True,
+                          "lag_reason": "RANS3PF's tau takes the extrapolated velocity of the previous time levels "
+                                        "(velocityStar), never the iterate (lagged: true)",
                           "subgrid_lag": True, "shock_capturing": {"factor": 0.5, "lag": True}},
         "requires": ["pressure_increment", "pressure", "pressure_spin_up"],
         "physics": {
@@ -275,6 +284,8 @@ CELLS = [
         "components": ["fields"],
         # pseudo-time to steady state: no physical time integration, a Newton step controller
         "time_integration": {"options": _NO_TIME, "default": "none"},
+        # RDLS.h's lag_subgridError = 1 lags tau's dH alone, once per accepted step (RDLS.SubgridError(lag=True) keeps
+        # dH_sge, copied by updateSubgridErrorHistory), which is the word: lagged: true reaches subgridError.lag
         "stabilization": {"options": ["SUPG"], "default": "SUPG",
                           "shock_capturing": {"factor": 0.9, "lag": False}},
         "physics": {

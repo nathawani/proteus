@@ -700,6 +700,13 @@ def gauge_objects(doc, owners):
         (sub, variables), = chosen.items()
         common = {"sampleRate": float(gauge.get("sample_rate") or 0.0),
                   "fileName": gauge.get("file") or "%s.csv" % name}
+        window = gauge.get("active_time")
+        if window is not None:
+            # a deck's activeTime=(t0, t1): ymf's `active_time`, two numbers with t0 < t1 (checked on load; a plain
+            # document that skips the load is checked here)
+            if len(window) != 2 or not float(window[0]) < float(window[1]):
+                raise RealizeError("gauge %s: active_time is a window [t0, t1] with t0 < t1, not %r" % (name, window))
+            common["activeTime"] = (float(window[0]), float(window[1]))
         if kind == "point":
             if not gauge.get("points"):
                 raise RealizeError("gauge %s: a point gauge needs points" % name)
@@ -748,6 +755,54 @@ def _gauge_owners(model_list, subs, variables_of):
     return owners
 
 
+def weak_penalties(split, found):
+    """{sub-problem: penalty} the spec's weakly imposed velocity conditions state (ymf's ``kind: weak`` with a
+    ``penalty``), and the refusals of every weak condition the apps cannot take as stated.
+
+    RANS2P and RANS3PF impose a velocity Dirichlet datum by a Nitsche penalty ``eb_penalty_constant / h`` (symmetric
+    form; the setters' own default 100, or a ``proteus:`` hint): a weak velocity condition's ``penalty`` is that
+    constant, and a weak one that states none runs at the hint's or the default. The penalty is one number per
+    sub-problem, so conditions that state different ones, or a penalty that disagrees with a hint's
+    ``eb_penalty_constant``, are refused. Refused by name: a weak condition on anything else (the pressure's datum, the
+    interface's carriers' inflow flux, a Neumann condition: their setters decide how a face is imposed and none takes a
+    penalty), and a ``form`` other than ``symmetric``."""
+    owners = {m.subproblem: m for m in found if "eb_penalty_constant" in m.coefficients and "velocity" in m.components}
+    out = {}
+    for sub in split["subproblems"]:
+        for c in sub.get("boundary_conditions") or []:
+            if c.get("kind") != "weak":
+                continue
+            where = c.get("part") or c.get("region")
+            what = "%s: the condition on %s (%s on %s)" % (sub["name"], c["variable"], c["type"], where)
+            model = owners.get(sub["name"])
+            vector = len((sub.get("unknowns") or {}).get(c["variable"]) or []) > 1
+            if model is None or c["type"] != "dirichlet" or not vector:
+                raise RealizeError(
+                    "%s is imposed weakly (imposed: weak%s): the two-phase tank's boundary setters decide how each "
+                    "face is imposed, and only the velocity's Dirichlet data take a stated Nitsche penalty "
+                    "(RANS2P/RANS3PF eb_penalty_constant); state it strong (the default) or leave the kind out" % (
+                        what, ", penalty %g" % c["penalty"] if c.get("penalty") is not None else ""))
+            if c.get("form") not in (None, "symmetric"):
+                raise RealizeError("%s is imposed weakly in the %s form: %s imposes its velocity data in the "
+                                   "symmetric Nitsche form only" % (what, c["form"], model.module))
+            if c.get("penalty") is None:
+                continue
+            penalty = float(c["penalty"])
+            if penalty <= 0.0:
+                raise RealizeError("%s states penalty %g: a positive constant (it is over h)" % (what, penalty))
+            if sub["name"] in out and out[sub["name"]] != penalty:
+                raise RealizeError("%s states penalty %g, and another weak velocity condition of %s states %g: %s has "
+                                   "one eb_penalty_constant" % (what, penalty, sub["name"], out[sub["name"]],
+                                                               model.module))
+            if model.sources.get("eb_penalty_constant") == "hint" and \
+                    float(model.coefficients["eb_penalty_constant"]) != penalty:
+                raise RealizeError("%s states penalty %g, and the proteus: hint of %s sets eb_penalty_constant %g: "
+                                   "one of them" % (what, penalty, sub["name"],
+                                                    float(model.coefficients["eb_penalty_constant"])))
+            out[sub["name"]] = penalty
+    return out
+
+
 def two_phase(doc, found, split, realization, name, outdir, ranks=1):
     """A ``TwoPhaseFlowProblem`` built from the dispatch, initialized (its p and n modules built) and checked."""
     from proteus import Comm, LinearSolvers
@@ -791,6 +846,12 @@ def two_phase(doc, found, split, realization, name, outdir, ranks=1):
         "triangle, h = %g" % he,
         "final_time": final_time, "outputs": outputs, "linear_solver": "%s (%s)" % (solver, direct),
         **{k: values[k] for k in ("rho_0", "nu_0", "rho_1", "nu_1", "gravity", "surface_tension")}}}
+    penalties = weak_penalties(split, found)
+    for model in found:
+        if model.subproblem in penalties:
+            # the dispatch says what is built (check_built compares it, the archive records it)
+            model.coefficients["eb_penalty_constant"] = penalties[model.subproblem]
+            model.sources["eb_penalty_constant"] = "weak velocity condition"
     for model in found:
         param = physics.modelDict[model.subproblem]
         for flag, value in model.coefficients.items():
@@ -812,6 +873,14 @@ def two_phase(doc, found, split, realization, name, outdir, ranks=1):
     if gauges:
         record["system"]["gauges"] = {s: [g.fileName for g in items] for s, items in gauges.items()}
     problem.initializeAll()
+    for model in found:
+        degree = model.numerics.get("quadrature_order")
+        n = physics.modelDict[model.subproblem].n
+        if degree is not None and n.elementQuadrature.order != degree:
+            # a degree the spec states, in place of the problem's (3 / 5, or 6 for cut cells)
+            from proteus import FemTools as ft
+            n.elementQuadrature = ft.SimplexGaussQuadrature(dim, degree)
+            n.elementBoundaryQuadrature = ft.SimplexGaussQuadrature(dim - 1, degree)
     petsc_options, unused = _check_petsc_options(found, split, entry, ranks)
     prefixes = {}
     for model in found:
@@ -847,29 +916,31 @@ def two_phase(doc, found, split, realization, name, outdir, ranks=1):
 
 class _AuxiliaryInitial(object):
     """The initial value of a relaxation auxiliary: ymf's expression of the depth's initial value (``h^2``, ``0``),
-    called as SWFlow calls an initial condition, ``uOfXT(X, t)``."""
+    called as SWFlow calls an initial condition, ``uOfXT(X, t)``. It is read in ymf's notation, so it may name the
+    model's coefficients too (a solitary wave's ``h w`` reads the wave's ``c``, ``d0``, ``A``, ``r``, ``xs`` and the
+    crest's ``H``); ``coefficients`` (name -> ymf's resolved value) are substituted as the expression is parsed."""
 
-    def __init__(self, text, depth_name, depth, dim):
-        import sympy
-        from sympy.parsing.sympy_parser import (convert_xor, implicit_multiplication, parse_expr,
-                                                standard_transformations)
-        symbols = {name: sympy.Symbol(name) for name in (depth_name, "x", "y", "z", "t")}
+    def __init__(self, text, depth_name, depth, dim, coefficients=None):
+        from ymf.symbolic.adr import to_code
+        from ymf.symbolic.language import Space, SymbolicError, parse_expression
+        from proteus.ADRProblem import _GLOBALS, _compile
         try:
-            expression = parse_expr(text, local_dict=symbols, transformations=standard_transformations + (
-                convert_xor, implicit_multiplication))
-        except (sympy.SympifyError, SyntaxError, TypeError, NameError) as exc:
-            raise RealizeError("an auxiliary's initial value %r is not an expression of %s, x, y, t: %s"
-                               % (text, depth_name, exc)) from None
-        extra = sorted(str(s) for s in expression.free_symbols - set(symbols.values()))
+            expression = parse_expression(text, Space(dim, {depth_name: 0}, coefficients or {}))
+        except SymbolicError as exc:
+            raise RealizeError("an auxiliary's initial value %r is not an expression of %s, x, y, t and the "
+                               "model's coefficients: %s" % (text, depth_name, exc)) from None
+        extra = sorted(s.name for s in expression.free_symbols if s.name not in (depth_name, "x", "y", "z", "t"))
         if extra:
-            raise RealizeError("an auxiliary's initial value %r reads %s: only the depth %s, x, y, t"
-                               % (text, ", ".join(extra), depth_name))
-        self.function = sympy.lambdify([symbols[depth_name], symbols["x"], symbols["y"], symbols["t"]], expression,
-                                       "numpy")
+            raise RealizeError("an auxiliary's initial value %r reads %s: only the depth %s, x, y, t and the "
+                               "model's coefficients" % (text, ", ".join(extra), depth_name))
+        self.code = _compile(to_code(expression))
+        self.globals = _GLOBALS
+        self.depth_name = depth_name
         self.depth = depth
 
     def uOfXT(self, X, t):
-        return float(self.function(self.depth.uOfXT(X, t), X[0], X[1], t))
+        scope = {self.depth_name: self.depth.uOfXT(X, t), "x": X[0], "y": X[1], "t": t}
+        return float(eval(self.code, self.globals, scope))
 
 
 class _OfPoint(object):
@@ -887,6 +958,50 @@ class _OfPoint(object):
         if self.dim > 2:
             ns["z"] = X[2]
         return eval(self.code, _GLOBALS, ns) + 0.0 * X[0]
+
+
+def _coefficient_values(doc, dim):
+    """The model's coefficients as ymf resolves them (name -> a number or an expression of x, y, t)."""
+    from ymf.symbolic.problem import _coefficients
+    return _coefficients(doc["model"]["strong_form"].get("coefficients") or {}, dim, strict=False)
+
+
+#: SWFlow's analytical solution, by the problem's variable (the keys the p modules read)
+SHALLOW_WATER_EXACT = {"water_height": "h_exact", "x_mom": "hu_exact", "y_mom": "hv_exact",
+                       "h_times_eta": "heta_exact", "h_times_w": "hw_exact", "h_times_beta": "hbeta_exact"}
+
+
+def shallow_water_analytical(doc, unknowns, components, variables, dim):
+    """SWFlow's ``analyticalSolution`` from the spec's ``solution_paths.analytical`` (its first entry, as ymf's
+    ``adr_problem`` reads it): ``{key: object with uOfXT}`` or None when the spec states none. The entry is
+    ``name = expr`` lines over x, y, t and the model's coefficients, one per unknown it gives (the depth, the
+    discharge as ``(a, b)``); an unknown it does not give is refused by name, as the run archives each solution
+    beside its exact one. The relaxation's auxiliaries are the exact depth's, by the rule that sets their initial
+    values (``auxiliary_record``'s expressions, :class:`_AuxiliaryInitial`), which the deck states the same way
+    (``heta_exact = h_exact^2``, ``hw_exact = hbeta_exact = 0``)."""
+    from ymf.symbolic.language import Space, SymbolicError
+    from ymf.symbolic.notation import NotationError, Parser
+    from ymf.symbolic.problem import _components
+    entries = (doc.get("solution_paths") or {}).get("analytical") or []
+    if not entries:
+        return None
+    entry = entries[0]
+    ranks = {name: (0 if len(comps) == 1 else 1) for name, comps in unknowns.items()}
+    space = Space(dim, {}, _coefficient_values(doc, dim))
+    where = "analytical solution %s" % entry["name"]
+    try:
+        values = Parser(space).assignments(entry["solution"]["formula"], ranks)
+        codes = {}
+        for name, value in values.items():
+            codes.update(_components(value, name, ranks[name], space, where))
+    except (NotationError, SymbolicError) as exc:
+        raise RealizeError("%s: %s" % (where, exc)) from None
+    missing = [c for c in components if c not in codes]
+    if missing:
+        raise RealizeError("%s gives no value for %s: the shallow-water realizer archives it beside every unknown "
+                           "(give %s)" % (where, ", ".join(missing), ", ".join(sorted(ranks))))
+    exact = {SHALLOW_WATER_EXACT[v]: _field(codes[c], dim) for v, c in zip(variables[:3], components)}
+    return exact
 
 
 def _coefficient_code(doc, name, dim):
@@ -1020,11 +1135,15 @@ def shallow_water_boundary(split):
                                "a wall or an outflow holds on the boundary less the parts a state is stated on "
                                "(excluding), not on a part")
     if any(c.get("flags") is not None for c in treatment):
+        # SWFlow's treatment is one switch for the whole boundary (reflectingBCs): the treatment's tags and the tags a
+        # state is stated on (a region of tags, with no `part` of its own) between them cover every tag of the mesh
         tags = {int(v) for v in (region or {}).get("boundary_tags", {}).values()}
-        if any(not tags <= {int(f) for f in c["flags"]} for c in treatment if c.get("flags") is not None):
+        stated = {int(f) for c in states if c.get("flags") is not None and c.get("part") is None
+                  and c.get("where") is None for f in c["flags"]}
+        if any(not tags <= ({int(f) for f in c["flags"]} | stated) for c in treatment if c.get("flags") is not None):
             raise RealizeError("the shallow-water realizer takes one boundary treatment on the whole boundary: "
-                               "name every boundary tag of the mesh (%s) in each condition's region"
-                               % ", ".join(sorted(map(str, tags))))
+                               "name every boundary tag of the mesh (%s) in each condition's region, or state "
+                               "the rest" % ", ".join(sorted(map(str, tags))))
     stated = {c["part"] for c in states if c.get("part") is not None}
     for c in treatment:
         loose = [code for code in c.get("excluding") or [] if code not in stated]
@@ -1072,6 +1191,7 @@ def precheck(doc, found, split, ranks=None):
         raise RealizeError("nothing realizes family %s yet (the table realizes %s)"
                            % (found.family, ", ".join(sorted(table.REALIZERS))))
     if found.family == "two_phase_level_set":
+        weak_penalties(split, found)
         tank_sides(split)
         _two_phase_values(doc, split["dim"], found)
         _linear_solver(_entry(doc, found.discretization), ranks)
@@ -1159,6 +1279,7 @@ def shallow_water(doc, found, split, realization, name, outdir, ranks=1):
     variables = ["water_height", "x_mom", "y_mom"]
     initial = {v: _field(split["initial"][c], dim) for v, c in zip(variables, components)}
     auxiliary_record = {}
+    auxiliary_texts = {}
     if found.family == "dispersive_shallow_water":
         # the relaxation's auxiliaries (h eta, h w, h beta) start from the spec's initial values: their defaults are
         # the roles' (h^2, 0, 0), a function of the depth's initial value
@@ -1170,7 +1291,14 @@ def shallow_water(doc, found, split, realization, name, outdir, ranks=1):
                                    % (model.subproblem, role))
             variables.append(variable)
             auxiliary_record[variable] = "%s = %s" % (by_role[role]["name"], by_role[role]["initial"])
-            initial[variable] = _AuxiliaryInitial(by_role[role]["initial"], depth[0], initial["water_height"], dim)
+            auxiliary_texts[variable] = by_role[role]["initial"]
+            initial[variable] = _AuxiliaryInitial(by_role[role]["initial"], depth[0], initial["water_height"], dim,
+                                                  _coefficient_values(doc, dim))
+    exact = shallow_water_analytical(doc, unknowns, components, variables, dim)
+    if exact is not None:
+        for variable in variables[3:]:
+            exact[SHALLOW_WATER_EXACT[variable]] = _AuxiliaryInitial(
+                auxiliary_texts[variable], depth[0], exact["h_exact"], dim, _coefficient_values(doc, dim))
     physical = dict(SWF.default_physical_parameters)
     for role, key in table.SHALLOW_WATER_COEFFICIENT_ROLES.items():
         physical[key] = _shallow_water_value(doc, _by_role(doc, role), dim)
@@ -1181,7 +1309,8 @@ def shallow_water(doc, found, split, realization, name, outdir, ranks=1):
         outputStepping=SWF.OutputStepping(final_time, dt_output=final_time / outputs),
         structured=structured, he=he, nnx=nnx, nny=nny, domain=domain, initialConditions=initial,
         boundaryConditions={v: _state_function(v, states) for v in variables},
-        reflectingBCs=boundary["reflectingBCs"], bathymetry=bathymetry, genMesh=stored is None)
+        reflectingBCs=boundary["reflectingBCs"], bathymetry=bathymetry, genMesh=stored is None,
+        analyticalSolution=exact)
     # copies: SWFlowProblem hands out its module's default dicts, which a deck then edits in place
     problem.physical_parameters = physical
     problem.swe_parameters = dict(SWF.default_swe_parameters)
@@ -1189,6 +1318,13 @@ def shallow_water(doc, found, split, realization, name, outdir, ranks=1):
         if flag in model.coefficients:
             problem.swe_parameters[flag] = model.coefficients[flag]
     problem.swe_parameters["SSPOrder"] = model.numerics["timeOrder"]
+    if model.numerics.get("quadrature_order") not in (None, 3):
+        # a degree the spec states: SWFlow's element and facet rules (its n modules read them from the problem's FESpace)
+        from proteus import FemTools as ft
+        problem.FESpace = dict(problem.FESpace)
+        problem.FESpace["elementQuadrature"] = ft.SimplexGaussQuadrature(dim, model.numerics["quadrature_order"])
+        problem.FESpace["elementBoundaryQuadrature"] = ft.SimplexGaussQuadrature(dim - 1,
+                                                                                 model.numerics["quadrature_order"])
     problem.swe_parameters["cfl"] = found.system["runCFL"]
 
     # the p and n modules, as parun --SWEs loads them: they read the problem from Context
@@ -1200,8 +1336,10 @@ def shallow_water(doc, found, split, realization, name, outdir, ranks=1):
     n = defaults.load_numerics(models["n"], path=path)
     p.name = models["p"]
     check_built(found, [(model, p, n)], dim)
-    gauges = gauge_objects(doc, _gauge_owners(found, {model.subproblem: sub},
-                                              lambda m: list(p.coefficients.variableNames)))
+    # a gauge on the model's unknowns samples the depth and the discharge's components (the first three variables); the
+    # dispersive family's relaxation auxiliaries (h eta, ...) are the spec's unknowns' too only by their Proteus names
+    names = list(p.coefficients.variableNames)
+    gauges = gauge_objects(doc, {model.subproblem: (sub, list(zip(components + names[len(components):], names)))})
     if gauges:
         n.auxiliaryVariables = gauges[model.subproblem]
     petsc_options, unused = _check_petsc_options(found, split, entry, ranks)
@@ -1219,6 +1357,7 @@ def shallow_water(doc, found, split, realization, name, outdir, ranks=1):
     record = {"boundary": {"whole boundary": boundary["name"], "reflectingBCs": boundary["reflectingBCs"],
                            **({"states": [st["what"] for st in states]} if states else {})},
               "initial": {**dict(zip(variables, components)), **auxiliary_record},
+              **({"analytical": doc["solution_paths"]["analytical"][0]["name"]} if exact is not None else {}),
               "system": {"final_time": final_time, "outputs": outputs, "mesh": ("stored %s, h = %g" % (stored, he) if stored is not None else
                        "structured, %d x %d nodes" % (nnx, nny) if structured else "triangle, %s" % (
                   domain.MeshOptions.triangleOptions,)),

@@ -122,8 +122,50 @@ class _CoupledFields(object):
     def _key(store, key):
         return "%s|%s|%d" % (store, key[0], key[1])
 
+    #: The fields a ``stateMode`` of ``dofs`` leaves out of the archive, by the kernel module of the model whose
+    #: they are: ``(rebuilt always, rebuilt unless the model is one that MCorr corrects)``, as ``fnmatch`` patterns
+    #: on ``<store>|<name>|<component>``. A field is listed only where a hot start measured without it is bitwise
+    #: the uninterrupted run (test_state_oracle.py: ``test_a_dofs_state_...``, on damBreakLevelSet and bed_sediment):
+    #: a coupled field one model reads before the model that owns it has refreshed it is state, and which they are
+    #: depends on the deck's model order, so a kernel that is not listed (Richards, ADR, SW2DCV, ...) writes all of
+    #: them. ``ebqe|grad(u)|*`` is never left out (NCLS3P's is read by MCorr3P first in bed_sediment); VOF's
+    #: ``q|u``, ``ebqe|u`` and ``q|m`` are state (MCorr's postStep writes the mass-corrected value into them).
+    _REBUILT_ALWAYS = ("q|grad(u)|*", "numericalFlux.ebqe|*", "q|velocity|*", "ebq|velocity|*", "q|H(u)|*")
+    _REBUILT_VALUES = ("q|u|*", "ebqe|u|*", "q|m|*")
+    _REBUILT_BY_MODULE = {"proteus.kernels.RANS2P": True, "proteus.kernels.RANS3PF": True,
+                          "proteus.kernels.RANS3PSed": True, "proteus.kernels.Pres": True,
+                          "proteus.kernels.PresInit": True, "proteus.kernels.PresInc": True,
+                          "proteus.kernels.NCLS": True, "proteus.kernels.NCLS3P": True,
+                          "proteus.kernels.RDLS": True, "proteus.kernels.MCorr": True,
+                          "proteus.kernels.MCorr3P": True, "proteus.kernels.VOS3P": True,
+                          "proteus.kernels.VOF3P": True,
+                          #the values stay: MCorr's correction writes them
+                          "proteus.kernels.VOF": False}
+
+    def rebuilt(self):
+        """The ``fnmatch`` patterns of the fields of this model that a hot start rebuilds (``stateMode`` ``dofs``)."""
+        values = self._REBUILT_BY_MODULE.get(type(self.lm.coefficients).__module__)
+        if values is None:
+            return ()
+        return self._REBUILT_ALWAYS + (self._REBUILT_VALUES if values else ())
+
     def state(self):
-        return {self._key(store, key): v.copy() for (store, key), v in self.ns._coupledFields(self.lm)} or None
+        import fnmatch
+        rebuilt = self.rebuilt() if self.ns.stateMode == "dofs" else ()
+        fields = {self._key(store, key): v.copy() for (store, key), v in self.ns._coupledFields(self.lm)
+                  if not any(fnmatch.fnmatch(self._key(store, key), pat) for pat in rebuilt)}
+        return fields or None
+
+    #: the space of the arrays of the stores whose rows are known (StateRepartition): by element for the element
+    #: quadrature points (``q``), by exterior face for ``ebqe``. Declared, not inferred from the leading dimension,
+    #: which two spaces share when a rank holds as many exterior faces as elements or as dofs (bathyduck on 1,024
+    #: ranks: a (1210, 4) ``ebqe|u|0`` was refused as ambiguous). ``ebq`` is left to the inference: its leading
+    #: dimension is not the element count.
+    _SPACE_OF_STORE = {"q": "E", "ebqe": "X", "numericalFlux.ebqe": "X"}
+
+    def state_spaces(self):
+        return {self._key(store, key): self._SPACE_OF_STORE[store] for (store, key), v in self.ns._coupledFields(self.lm)
+                if store in self._SPACE_OF_STORE}
 
     def set_state(self, state):
         for (store, key), v in self.ns._coupledFields(self.lm):
@@ -141,12 +183,31 @@ class _SolverUnknowns(object):
     def __init__(self, model):
         self.model = model
 
+    def _dofs(self):
+        lm = self.model.levelModelList[-1]
+        return [lm.u[ci].dof for ci in range(lm.coefficients.nc)]
+
     def state(self):
-        return {"u": numpy.array(self.model.uList[-1], copy=True)}
+        # the dofs of every component too: a continue hot start on another partition cannot read the frame (the
+        # archive's node numbering is the writing run's partition, not this one's), and the moved dofs are the
+        # ones the archived step ended with (restoreArchivedDofs)
+        st = {"u": numpy.array(self.model.uList[-1], copy=True)}
+        for ci, dof in enumerate(self._dofs()):
+            st["dof%d" % ci] = numpy.array(dof, copy=True)
+        return st
+
+    def state_spaces(self):
+        spaces = {"u": "U"}
+        for ci in range(len(self._dofs())):
+            spaces["dof%d" % ci] = "D%d" % ci
+        return spaces
 
     def set_state(self, state):
         if numpy.shape(state["u"]) == self.model.uList[-1].shape:
             self.model.uList[-1][:] = state["u"]
+        for ci, dof in enumerate(self._dofs()):
+            if numpy.shape(state.get("dof%d" % ci)) == dof.shape:
+                dof[:] = state["dof%d" % ci]
 
 
 class _SystemStep(object):
@@ -239,6 +300,11 @@ class NS_base(object):  # (HasTraits):
         #the solver state is written at the final step, at a checkpoint, and at every stateEvery-th frame (0: not
         #otherwise); a frame carries the solution only, as before the state existed (--state-every)
         self.stateEvery = int(getattr(opts, 'stateEvery', 0) or 0)
+        #what the solver state holds (--state-mode): "full" every array of the owners' state() (the default);
+        #"dofs" leaves out the coupled fields a hot start rebuilds (_CoupledFields._REBUILT_BY_MODULE)
+        self.stateMode = getattr(opts, 'stateMode', 'full') or 'full'
+        if self.stateMode not in ("full", "dofs"):
+            raise ValueError("stateMode must be 'full' or 'dofs', not %r" % (self.stateMode,))
         if self.stateEvery < 0:
             raise ValueError("stateEvery must be 0 (the final step and checkpoints only) or a number of frames, not %r"
                              % (self.stateEvery,))
@@ -263,6 +329,10 @@ class NS_base(object):  # (HasTraits):
         self._solverStateRefused = []
         #what _solverStateUsable read, by model name, for _applySolverState
         self._solverStateRead = {}
+        #the models whose state was moved to this partition (continue hot start, M1)
+        self._solverStateMoved = set()
+        #models whose frame cannot be read (femSpace has no readFunctionXdmf): their dofs come from the solver state
+        self._dofsFromState = set()
         if self.hotStartMode not in ('continue', 'restart'):
             raise ValueError("hotStartMode must be 'continue' or 'restart', not %r" % (self.hotStartMode,))
         from . import Comm
@@ -504,6 +574,12 @@ class NS_base(object):  # (HasTraits):
         for p,n,s,mlMesh,index \
             in zip(self.pList,self.nList,self.sList,self.mlMesh_nList,list(range(len(self.pList)))):
 
+            # a deck that does not set ``l_atol_res`` gets 1e-3 of its own ``nl_atol_res`` (default_n.l_atol_res is None):
+            # resolved here, after the n file has set ``nl_atol_res``. The old default 1.0 let the Krylov solver accept
+            # a zero update whenever the residual was below 1 (every article deck with a small nl_atol_res)
+            if n.l_atol_res is None and n.nl_atol_res is not None:
+                n.l_atol_res = 1.0e-3 * n.nl_atol_res
+
             if self.so.needEBQ_GLOBAL:
                 n.needEBQ_GLOBAL = True
 
@@ -694,7 +770,13 @@ class NS_base(object):  # (HasTraits):
                     for cj in range(lm.coefficients.nc):
 
                         if not isinstance(self.pList[0].domain,Domain.PUMIDomain):
-                          lm.u[cj].femSpace.readFunctionXdmf(self.ar[index],lm.u[cj],tCount)
+                          if hasattr(lm.u[cj].femSpace, "readFunctionXdmf"):
+                            lm.u[cj].femSpace.readFunctionXdmf(self.ar[index],lm.u[cj],tCount)
+                          else:
+                            # a space whose frame this run cannot read (the discontinuous Galerkin spaces): its dofs
+                            # are the solver state's (``dof<ci>`` of the unknowns owner), put back by
+                            # restoreSolverStates, which refuses a hot start that has no usable state
+                            self._dofsFromState.add(m.name)
                         lm.setFreeDOF(lu)
                         lm.timeIntegration.tLast = time
                         lm.timeIntegration.t = time
@@ -722,10 +804,16 @@ class NS_base(object):  # (HasTraits):
                 getattr(av, "calculate_initial_solution", lambda: None)()
         if self.opts.hotStart:
             if time >= self.tnList[-1] - 1.0e-5:
-                logEvent("Modifying time interval to be tnList[-1] + tnList since tnList hasn't been modified already")
-                ndtout = len(self.tnList)
+                # The archive's step is the run's final time (or later): there is nothing left to compute, and the
+                # archive already holds this step with its solver state. The old code shifted the output times by
+                # ``time`` and ran the whole deck again (a hot start at T went on to 2T). The models are still built
+                # and initialized below with a first interval after ``time`` (their step controllers read it), but
+                # no interval is stepped and nothing is written.
+                logEvent("Hot start at t = %g, the final time %g: nothing to compute, the archive is left as it is" %
+                         (time, self.tnList[-1]), level=0)
                 self.tnList = [time + i for i in self.tnList]
                 self.tnList.insert(1, 0.9*self.tnList[0]+0.1*self.tnList[1])
+                self._hotStartedAtFinalTime = True
 
             else:
                 tnListNew=[time]
@@ -965,7 +1053,8 @@ class NS_base(object):  # (HasTraits):
         numTimeSteps=0
         start=0
 
-        for (self.tn_last,self.tn) in zip(self.tnList[:-1],self.tnList[1:]):
+        intervals = [] if getattr(self, "_hotStartedAtFinalTime", False) else zip(self.tnList[:-1], self.tnList[1:])
+        for (self.tn_last,self.tn) in intervals:
             logEvent("==============================================================",level=0)
             logEvent("Solving over interval [%12.5e,%12.5e]" % (self.tn_last,self.tn),level=0)
             logEvent("==============================================================",level=0)
@@ -1523,6 +1612,10 @@ class NS_base(object):  # (HasTraits):
             obj = getattr(lm, owner, None)
             if obj is not None and hasattr(obj, "state"):
                 yield owner, obj
+        controller = getattr(model, "stepController", None)
+        if controller is not None and hasattr(controller, "state"):
+            # the model's step controller: the linear initial-guess predictor's history (C14 round 4)
+            yield "stepController", controller
         if model is self.modelList[0]:
             # one system step for all the models: kept with the first
             yield "systemStep", _SystemStep(self.systemStepController)
@@ -1567,6 +1660,8 @@ class NS_base(object):  # (HasTraits):
                                "of this step are not this mesh's; hot start from a step before the change"
                                % (model.name, tCount, reasons[0]))
 
+    _PARTITION_MISMATCH = "it was written by a different partition"
+
     #: the entries of a solver state fingerprint written before the connectivity was added (2026-11-24)
     _FINGERPRINT_PARTITION = 5
 
@@ -1578,7 +1673,7 @@ class NS_base(object):  # (HasTraits):
         archived = numpy.asarray(archived).reshape(-1)
         n = cls._FINGERPRINT_PARTITION
         if not numpy.array_equal(archived[:n], current[:n]):
-            return False, "it was written by a different partition"
+            return False, cls._PARTITION_MISMATCH
         if len(archived) > n and not numpy.array_equal(archived, current):
             return False, ("it was written on a mesh with another connectivity (the mesh's topology changed in the "
                            "archived run, as an adapted mesh's does): its quadrature-point arrays are not this mesh's")
@@ -1645,10 +1740,13 @@ class NS_base(object):  # (HasTraits):
             return
         base = self._solver_state_group_path(model)
         items = []
+        states, hints = [], {}
         for owner, obj in self._solver_state_owners(model):
             st = obj.state()
             if st is None:
                 continue
+            states.append((owner, st))
+            hints[owner] = getattr(obj, "state_spaces", lambda: {})()
             for key, value in st.items():
                 if isinstance(value, numpy.ndarray):
                     items.append(("%s/a.%s" % (owner, key), value))
@@ -1657,6 +1755,7 @@ class NS_base(object):  # (HasTraits):
         #one order on every rank: a state's keys follow its dicts' insertion order, which can differ between
         #ranks (RANS2P's numericalFlux.ebqe gets ('u', 0)..('u', 3) in an order set by the process's string
         #hash seed), and the keys must match rank for rank below
+        items += self._repartitionItems(model, ar, states, hints)
         items = [("fingerprint", self._solver_state_fingerprint(model, index))] + sorted(items, key=lambda i: i[0])
         import json
         items.append(("policy", numpy.frombuffer(
@@ -1668,10 +1767,47 @@ class NS_base(object):  # (HasTraits):
             logEvent("Archive: the ranks have different solver state to write at step %d of model %s; "
                      "none is written and a hot start from this step rebuilds it" % (tCount, model.name), level=0)
             return
+        # the box of each rank's nodes, in a records dataset of its own that a hot start on another partition reads
+        # whole (one read, where a header is one read per old rank): it skips the old ranks that share no element
+        from . import StateRepartition as SR
+        ar.create_rank_records("%s/%s" % (base, self.SOLVER_STATE_BOUNDS),
+                               [("m1/bounds", SR.bounds(model.levelModelList[-1]))])
         self._writeSolverStateStamp(ar, stamp, tCount)
+
+    def _repartitionItems(self, model, ar, states, hints):
+        """The records a hot start on another partition needs next to the state (C14 mode M1,
+        ``StateRepartition``): the space of every array, this rank's elements and exterior faces by their input
+        numbering, and the dofs in element-local layout. Collective. When the state of this model cannot be moved
+        (an array fits no space, the ranks classify differently, a scalar differs between ranks) it is one item
+        saying why, and the same-partition read is unaffected."""
+        from . import StateRepartition as SR
+        import zlib, json
+        from mpi4py import MPI
+        lm = model.levelModelList[-1]
+        comm = ar.comm.comm.tompi4py()
+        reason, spaces, layouts = None, None, {}
+        header = []
+        try:
+            spaces, layouts = SR.classify(lm, states, hints.get)
+            header = SR.header(lm, spaces)
+        except SR.Ineligible as e:
+            reason = str(e)
+        code = zlib.crc32(json.dumps(sorted(spaces.items())).encode()) if reason is None else -1
+        lo, hi = comm.allreduce(code, op=MPI.MIN), comm.allreduce(code, op=MPI.MAX)
+        if lo != hi or lo < 0:
+            reasons = [r for r in comm.allgather(reason) if r]
+            reason = reasons[0] if reasons else "the ranks classify the arrays of the state differently"
+        elif not SR.scalars_agree(spaces, states, comm):
+            reason = "a scalar of the state differs between ranks (a global value that is not)"
+        if reason is not None:
+            logEvent("Archive: the solver state of model %s cannot be moved to another partition (%s); a hot "
+                     "start on the same partition is not affected" % (model.name, reason), level=0)
+            return [SR.refusal_item(reason)]
+        return header + sorted(layouts.items())
 
     #: the datasets of a model's solver state section: the ranks' records and the step they belong to
     SOLVER_STATE_RECORDS = "records"
+    SOLVER_STATE_BOUNDS = "bounds"
     SOLVER_STATE_STAMP = "step"
 
     @staticmethod
@@ -1924,7 +2060,15 @@ class NS_base(object):  # (HasTraits):
         """
         self._solverStateRefused = []
         self._solverStateRead = {}
+        self._solverStateMoved = set()
         usable = [self._solverStateUsable(m, index, tCount) for index, m in enumerate(self.modelList)]
+        if not all(usable) and self._dofsFromState:
+            raise RuntimeError("Hot start of %s: the archived frame of the dofs cannot be read for this finite element "
+                               "space (it has no readFunctionXdmf), so the dofs come from the archived solver state, "
+                               "and the state of this step is not usable%s. Hot start (continue) from a step whose "
+                               "state was written by this partition (or another one the state can be moved to)."
+                               % (", ".join(sorted(self._dofsFromState)),
+                                  "" if self.hotStartMode == "continue" else " in mode restart, which does not read it"))
         if not all(usable):
             self._solverStateRead = {}
             if self.hotStartMode == "continue":
@@ -1932,6 +2076,12 @@ class NS_base(object):  # (HasTraits):
             return False
         for index, m in enumerate(self.modelList):
             self._applySolverState(m, index)
+            if (m.name in self._solverStateMoved or m.name in self._dofsFromState) and index in self._archivedDofs:
+                # moved to another partition: the frame was read through this partition's node numbering, which is
+                # not the writing run's; the dofs the state carried (put back just now) are the archived ones
+                lm = m.levelModelList[-1]
+                self._archivedDofs[index][len(m.levelModelList) - 1] = [lm.u[cj].dof.copy()
+                                                                       for cj in range(lm.coefficients.nc)]
         for index, m in enumerate(self.modelList):
             self.restoreArchivedDofs(m, index)
         return True
@@ -1982,7 +2132,23 @@ class NS_base(object):  # (HasTraits):
             # the first reason any rank found (the partition, or the connectivity of an adapted mesh); collective,
             # so taken before the branches, which need not agree from rank to rank
             reasons = [r for r in comm.allgather(mismatch) if r]
-            if found is not None and found != tCount:
+            m1_why = None
+            #another partition of the same mesh: the state is moved through the input numbering (C14 mode M1)
+            if all(r == self._PARTITION_MISMATCH for r in reasons):
+                moved, why = self._repartitionedState(model, index, tCount, comm)
+                if moved is not None:
+                    logEvent("Hot start (continue, M1): the solver state of model %s was written by %d rank(s) and "
+                             "is moved to this partition of %d through the input mesh numbering"
+                             % (model.name, ar.rank_records_count("%s/%s" % (self._solver_state_group_path(model),
+                                                                              self.SOLVER_STATE_RECORDS)), ar.size),
+                             level=0)
+                    self._solverStateRead[model.name] = moved
+                    self._solverStateMoved.add(model.name)
+                    return True
+                m1_why = why
+            if m1_why:
+                why = m1_why
+            elif found is not None and found != tCount:
                 why = ("frame %d carries the solution only: the archive holds the solver state of step %d only "
                        "(it is written at the final step, at a checkpoint and every --state-every N frames)"
                        % (tCount, found))
@@ -1999,6 +2165,85 @@ class NS_base(object):  # (HasTraits):
         self._solverStateRead[model.name] = state
         return True
 
+    def _repartitionedState(self, model, index, tCount, comm):
+        """The archived solver state of ``model`` moved to this partition, ``(state, None)``, or ``(None, why)`` when
+        the archive cannot be moved (collective; every rank returns the same verdict).
+
+        The state was written by another number of ranks or another partition of the same mesh. Each array carries
+        its space (``StateRepartition``), the records carry every old rank's elements and exterior faces by their
+        input numbering, and this rank takes from the old ranks the rows of its own elements and faces (owners'
+        rows first), the scalars from old rank 0. The state keeps the keys ``_readSolverState`` returns."""
+        from . import StateRepartition as SR
+        import json
+        ar = self.ar[index]
+        hdf = ar.hdfFile
+        base = self._solver_state_group_path(model)
+        records = "%s/%s" % (base, self.SOLVER_STATE_RECORDS)
+        stamp = "%s/%s" % (base, self.SOLVER_STATE_STAMP)
+        why, spaces = None, None
+        if hdf is None or not ar.has_rank_records(records) or stamp not in hdf:
+            why = "none was archived"
+        elif int(hdf[stamp][...][0]) != tCount:
+            why = ("frame %d carries the solution only: the archive holds the solver state of step %d only (it is "
+                   "written at the final step, at a checkpoint and every --state-every N frames)"
+                   % (tCount, int(hdf[stamp][...][0])))
+        else:
+            first = dict(ar.read_rank_records(records, rank=0, keys=["m1/spaces"]) or [])
+            if "m1/spaces" not in first:
+                why = "it was written before the state could be moved to another partition"
+            else:
+                spaces = json.loads(bytes(first["m1/spaces"]).decode())
+                if "refused" in spaces:
+                    why = ("the archived state of this model cannot be moved to another partition: %s"
+                           % spaces["refused"])
+        lm = model.levelModelList[-1]
+        moved, failure, timing, n_old = {}, None, None, 0
+        if why is None:
+            def read(r, keys):
+                return dict(ar.read_rank_records(records, rank=r, keys=keys) or [])
+            try:
+                import time
+                t0 = time.time()
+                stats = {}
+                elements = SR.input_elements(lm)
+                t1 = time.time()
+                n_old = ar.rank_records_count(records)
+                boxes = ar.read_all_rank_records("%s/%s" % (base, self.SOLVER_STATE_BOUNDS), "m1/bounds")
+                if boxes is not None and len(boxes) != n_old:
+                    boxes = None
+                moved = SR.redistribute(lm, n_old, read, spaces, model.uList[-1], elements, stats, boxes)
+                total = time.time() - t0
+                timing = [t1 - t0, stats["t_headers"], stats["t_arrays"], total, stats["headers"], stats["overlapping"]]
+                scalars = read(0, [k for k, v in spaces.items() if v == "S"])
+                for item, value in scalars.items():
+                    moved[item] = value
+            except SR.Ineligible as e:
+                failure = str(e)
+            except (KeyError, ValueError) as e:
+                failure = "the archived records do not fit this model (%s: %s)" % (type(e).__name__, e)
+        failures = [f for f in comm.allgather(failure) if f]
+        if why is None and failures:
+            why = failures[0]
+        if why is None:
+            #what the move cost, over the ranks (every rank got here): the slowest rank sets the hot start's time
+            from mpi4py import MPI
+            mine = numpy.array(timing, dtype='d')
+            worst, whole = numpy.zeros_like(mine), numpy.zeros_like(mine)
+            comm.Allreduce(mine, worst, op=MPI.MAX)
+            comm.Allreduce(mine, whole, op=MPI.SUM)
+            n = float(comm.Get_size())
+            logEvent("Hot start: model %s state moved to this partition (%d ranks; slowest rank / mean): element keys "
+                     "%.2f / %.2f s, headers of %d of %d old ranks %.2f / %.2f s, arrays of %d overlapping old ranks "
+                     "%.2f / %.2f s, total %.2f / %.2f s"
+                     % (model.name, comm.Get_size(), worst[0], whole[0] / n, worst[4], n_old, worst[1], whole[1] / n,
+                        worst[5], worst[2], whole[2] / n, worst[3], whole[3] / n), level=0)
+        if why is not None:
+            return None, why
+        state = {}
+        for key, value in moved.items():
+            state[key] = value
+        return state, None
+
     def _applySolverState(self, model, index):
         """Put back the owners' archived state of ``model`` (checked usable by ``_solverStateUsable``)."""
         state = self._solverStateRead.pop(model.name, None)
@@ -2014,6 +2259,10 @@ class NS_base(object):  # (HasTraits):
                     continue
                 kind, key = name[len(prefix):].split(".", 1)
                 st[key] = value if kind == "a" else value.reshape(-1)[0].item()
+            if not st and owner == "coupledFields":
+                logEvent("Hot start: the coupled fields of model %s were not archived (--state-mode dofs): "
+                         "rebuilt from the restored solution" % model.name, level=0)
+                continue
             if not st:
                 logEvent("Hot start: no lag state archived for %s of model %s; "
                          "restarting its history from the restart state" % (owner, model.name), level=0)

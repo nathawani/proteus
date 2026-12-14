@@ -825,3 +825,236 @@ ADR form (`generator/inputs/*.json`, written by `generator/make_inputs.py` from 
 place of vof.h's and ncls.h's. `python generator_test.py` (`mpiexec -n 2 python generator_test.py` for the partitioned check)
 compares the two modules; `ADRH_MODULE=adrh_gen python vof_test.py` runs the proteus-fixture test on the generated functor.
 The report is `GENERATOR_SPIKE_REPORT_2026-11-16.md` next to the campaign notes.
+
+## RANS2P generated (`vms.h`, `vms_test.py`, `engine_run.py`; C19 RANS2P round, 2026-11-30)
+
+The generator (`generator/generate.py`) reads the spec's flow sub-problem (three equations, `stabilization: {method: ASGS, ...}`) and emits
+`FlowCoefficients<nS>`: the slots of ymf's ADR form (`m`, `dm`, `f`, `df`, the diffusion tensors `a`, `r`) of every equation as expressions over a
+scalar type, plus the spec's words as constants (`from_weak_form` = the inertia form, `stabilization.lagged`, the shock-capturing factor and its
+lag). `vms.h` is the ASGS/VMS template for any such functor, written once: the Galerkin terms, the strong residuals linearized at the subgrid
+state, tau (metric), tau_p, the adjoint terms with proteus's three switches, the lagged shock-capturing viscosity, the next viscosity, the CFL and
+the velocity as outputs. The Jacobian is the exact derivative of the template's residual by forward-mode AD (`dual.h`): it is proteus's Jacobian
+where proteus differentiates exactly, and its Picard Jacobian where the subgrid velocity is lagged (the lagged state is a constant). The
+conservative spec is rewritten to the non-conservative inertia form (`rho (v_t + v.grad v)`) by the continuity row when the spec says
+`nonconservative_inertia`: `H_c = sum df_cd d_I U_d - dm_c u_c (sum df_pd d_I U_d)`.
+
+* `vms_test.py` (module `adrh_gen`, ctest `gen_vms_test`): per element and assembled against proteus's RANS2P2D on `rans2p_damBreak_he0.05.npz`, block
+  by block; the spec's own viscosity law; the lagging theory; 3D against the hand-written `rans2p.h` on random tetrahedra.
+* `engine_run.py` / `engine_kernel.py` (not in ctest: they need a proteus build): the real `damBreakLevelSet` deck with RANS2P's calls answered
+  by the engine (generated elements + the engine's faces), modes `proteus|engine|check|shadow`; see its docstring.
+* What the spec cannot state and proteus's RANS2P does (each a bit of the driver or the template, each an ask for ymf): the density and viscosity
+  mixing by a *bounded* indicator (`clip(vf, 0, 1)`; the driver clamps chi); the viscosity mixing law (`mu = rho nu` with `nu` mixed, not
+  `mu` mixed: the spec as written differs on interface elements, `flow_nc`; `flow_proteus` is the spec with `mu = rho (nu_w (1-chi) + nu_a chi)`);
+  the non-conservative inertia (ymf's symbolic layer reads no `from_weak_form`: the label is carried to the generator by `make_inputs`; `rho dv/dt`
+  with a varying `rho` is "not of the form c dt(e)" in ymf's ADR form); the three SGE switches (`MOMENTUM_SGE`, `PRESSURE_SGE`, `VELOCITY_SGE`)
+  and `Ct`, `Cd` (4, 36) are template constants; the lag delay (proteus aliases the subgrid velocity and the viscosity to the current iterate
+  until each switches to lagging, independently: four variants `flow_proteus` (both lagged), `flow_unlagged`, `flow_alias`, `flow_sc_alias`);
+  the faces are generated since the faces round (below).
+
+## Faces generated, and VOF and NCLS in the same run (`vms_faces.h`, `faces_test.py`, `engine_scalar.py`; C19 faces round, 2026-12-02)
+
+`vms_faces.h` is the exterior-face template of the flow system, over the same slots the element template reads (`evaluate` at the face point over
+dual numbers; the Jacobian is the exact derivative, the upwinded inflow differentiates the normal speed too). The model-specific part is the
+non-conservative inflow flux `(g_c - u_c) s` for `s < 0` (`s` the convective speed of the subgrid linearization, `rho v . n`); the pressure
+Dirichlet term `(A[c][p] . n)(p_bc - p)`, the prescribed mass / advective / diffusive fluxes and the Nitsche terms (penalty `max(a) C_b / h_n`
+and the adjoint term with the transposed diffusion block) are generic. The generator reads, from the boundary declaration: `form` of the weak
+Dirichlet conditions (`symmetric` +1, `nonsymmetric` -1, `incomplete` 0; unstated = symmetric) as `adjointSigma`, `penalty` if stated (else the
+driver's `C_b`), and the stored entries of the diffusion tensors. A spec the template cannot take (the conservative inertia form, weak conditions
+of different forms or penalties, a diffusion term on the pressure) gets `facesAvailable = false` with the reason in `generated.h`; its elements are
+still generated. Per face point the engine supplies the boundary data (which components have a Dirichlet value or a prescribed flux, the values:
+`VMSFaceFields`), as proteus's kernel is handed them; proteus tests the row's own component's diffusive-flux flag for the adjoint term, and so does
+the template. `faces_test.py` (ctest `gen_faces_test`): per face against the hand-written faces and the assembled elements + faces against proteus's
+global arrays on the fixture, every flag combination (random flags, values and states), the `form`/`penalty` variants (`flow_nonsym`,
+`flow_incomplete`), 3D, and the generator's statements.
+
+`engine_scalar.py` answers VOF's and NCLS's kernel calls from the generated `vof` and `ncls` functors in the same run (`ENGINE_MODELS`, default
+`rans2p,vof,ncls`). proteus evaluates the shock-capturing viscosity at the current iterate until its lag switches on (the first calls of each
+model), which the spec states as `shock_capturing: {lagged: false}`: `make_inputs.py` writes those two variants (`vof_unlagged`, `ncls_unlagged`)
+and the driver takes the functor whose stated lag is the deck's; a call with no such variant stays proteus's and is reported.
+
+## RDLS and MCorr generated, in the same run (`engine_level.py`, `engine_level_test.py`; C19 RDLS/MCorr round, 2026-12-04)
+
+`engine_run.py` now answers RDLS's and MCorr's kernel calls too (`ENGINE_MODELS`, default `rans2p,vof,ncls,rdls,mcorr`), so in `damBreakLevelSet`
+all five models of the two-phase step run on generated functors. `engine_level.py` holds the two drivers (`make(adrh, "rdls" | "mcorr")` returns a
+residual and a Jacobian with `.supported(...)` and a `clock`), the way `engine_scalar.py` does for VOF and NCLS.
+
+* **RDLS** is the scalar SUPG template with a diffusion slot. proteus's redistancing adds `0.01 h_e` of background diffusion outside the band
+  `|phi_s| > 2 * 0.75 h`, which the spec (`ls_redistance`) does not state: `make_inputs.py` writes the variant `rdls_proteus` (the spec plus that
+  diffusion term and an `h_e` symbol; `inputs/rdls_proteus_2d.json`, `RdlsProteusCoefficients<2>` in `generated.h`). The pin of the dofs within
+  `eps_fact * h_phi` of the interface (`rdlsPinElement`) is a row operation, not a weak-form term (G9), and stays a numpy step of the driver; eps uses the
+  element's last quadrature point, as proteus does. `supported` refuses what the generated path does not cover (elliptic redistancing; `useExact` and porosity are lifted in the last two sections,
+  `freezeLevelSet != 1`, time integration, a lagged shock capturing, `useMetrics != 1`; 3D is lifted in the last section); `check_configuration` asserts the deck's `shockCapturingDiffusion`,
+  `epsFact_redist` and `backgroundDiffusionFactor` against the spec. Exterior faces: `generated_faces`.
+* **MCorr** is the existing `mcorr` functor (Galerkin form, Heaviside and Dirac of width 1.5 h, diffusion 10 h; constants parsed from the spec and
+  asserted against the deck). The driver writes `q_u`, `q_r` and `q_n` through the new binding `generated_galerkin_points(kernel, nd, xn, u, qp, fields)`
+  (u, r and grad u at points, for any Galerkin functor) and the exterior-face trace from `rdls_faces`. What stays proteus's, in `MCorr.py`: the
+  `isActive*` masks (the engine sets them to 1), the mass sum and the write-back of the correction.
+* **What the spec still cannot state** (asks for ymf/C42): the RDLS background diffusion `0.01 h_e` and its band; the pin as a constraint (a "pinned dofs"
+  word); the `1e-12` proteus adds to RDLS's `|grad phi|` denominator (ymf's derivative has none, which is the whole of the ~1e-12 relative agreement
+  below: the earlier 1e-14 of VOF/NCLS is rounding, this is a stated difference).
+* **Tolerances** (`engine_level_test.py`, ctest `gen_engine_level_test`): RDLS residual, numDiff and cfl 1e-9, Jacobian 1e-11, the face trace 1e-15 (one ulp: the fixture was written by an FMA-contracted proteus build, the module is not contracted), a Newton step and
+  the next-iterate residual; MCorr 1e-12; the refusals and assertions; the point binding on random states. `generator_test.py` compares `rdls_proteus` against the
+  hand-written functor with the same background (fixture 1.6e-11, random 2D 3.9e-13).
+* **In the run** (`engine_run.py compare e p`, `damBreakLevelSet`, T = 1 s, 128 steps, 1/2/3 ranks, pinned partition, Mac): the engine's RDLS and MCorr
+  were asked for every residual call (RDLS 697, MCorr 467 of 702 at T = 2) and answered them. Per field, per step, worst `max|diff| / max|ref|` of that step: RDLS
+  1.7e-12 (largest absolute 2.5e-12, field max 2.4), NCLS 1.7e-12 (the RDLS output feeds it), VOF 2.0e-12, RANS2P at most 5e-12 (T = 2); MCorr 3.4e-10 *relative*,
+  which is an absolute 1.4e-14 on a correction of size 2e-3 (rounding). Final-step differences are at most 3e-12 for every field at every rank count.
+  The engine run and the proteus run at the same rank count were compared; the serial = N-ranks check is that proteus's own partitioned runs agree with
+  the pinned partition. These ran on the Mac, not on ceds-model.
+* **Time** (one rank, T = 2 s, 231 steps, seconds in the kernel calls of the whole run, proteus kernels vs engine): RDLS 0.106 vs 0.235 (the generated functor itself
+  0.113), MCorr 0.052 vs 0.111 (functor 0.042), VOF 0.092 vs 0.150, NCLS 0.102 vs 0.272; whole run 4.4 s vs 7.4 s. The functors cost what proteus's kernels cost; the rest is
+  the numpy glue and the proxy (assembly through `bincount`, the pin, the fields), which a C++ driver would take. A finer mesh (5816 nodes instead of 407, T = 0.2 s, 54 steps)
+  gives RDLS 0.33 vs 0.63, MCorr 0.15 vs 0.29, wall 22.9 vs 31.5 s, with RDLS at 3.7e-13 and MCorr at an absolute 2.8e-15 (field max 2.9e-4).
+* **Stabilization terms, for C51 round 2.** The generator takes them as words of the sub-problem and as template constants, not as slots: `stabilization.method`
+  (ASGS for the flow system) and `tau`'s metric form are in `vms.h`; the scalar SUPG template takes `tauForm` (0 = element size, 1 = metric), the shock-capturing
+  factor, exponent (`scBeta`) and reference, and its lag (`shock_capturing.lagged`, which the spec states and `make_inputs.py` writes as `*_unlagged`
+  variants); the scalar SUPG `lagged` word is the next section. Background diffusion that proteus adds outside the spec (RDLS) is a diffusion
+  entry of a constructed variant.
+
+
+## Scalar SUPG `lagged: true` (`vof.h`, `supg_reference.py`, `engine_scalar.py`; C19 lagged round, 2026-12-06)
+
+**The word** (cekees, 2026-12-06): `stabilization: {lagged: true}` on a scalar SUPG sub-problem means *the advective velocity in tau is the previous time level's*. With
+`a = df + dH` (the velocity of the strong residual), `R(u) = m_t + a . grad u`, `L*(w) = -a . grad w` and `G = J^-T J^-1`:
+
+    tau = 1 / sqrt(Ct (alpha dm)^2 + a_n . G a_n + 1e-8)      a_n = a at time level n (the start of the step), constant over the step's Newton iterations
+    R_i = sum_q [ m_t w_i - f . grad w_i + H w_i + tau R(u) L*(w_i) + nu grad u . grad w_i ] dV      (R, L*, f, H with the current a)
+
+(`tauForm` 1, no time term: `tau = 1 / (sqrt(a_n . G a_n) + 1e-8)`.) Only the velocity in tau is lagged: `alpha dm` is the current integrator's, the strong residual, the adjoint
+and the weak form use the current iterate's velocity, and the Jacobian does not differentiate tau (it is a constant of the step; the strong residual and adjoint still depend on u
+through `a` where `a` depends on grad u, which the `exactJacobian` slot of nonlinear Hamiltonians keeps). Shock capturing has its own word (`shock_capturing.lagged`).
+
+**Generator.** `stabilization.lagged` is no longer a refusal for SUPG: the functor says `static constexpr bool subgridLagged` (`functor_info`'s `subgridLagged`) and its
+`supgParameters` set `SUPGParameters::lag_tau`. The kernel (`scalarSUPGElement`) takes the previous level's `a` as `aLast (nQ, nS)` and writes this call's `a` to `aOut`; a
+lagging functor without `aLast` is an error, not a silent fall back to the current velocity. Module: `generated_supg_lag(..., aLast)` returns `aOut` as its sixth output
+(`generated_supg` refuses a lagging functor). Variants (generator/make_inputs.py `subgrid_lagged`): `vof_sglag`, `ncls_sglag`, `vof_unlagged_sglag`, `ncls_unlagged_sglag` (the shock-capturing
+lag as stated, and not lagged for the first calls), `rdls_proteus_sglag`.
+
+**Which of proteus's lags matches** (read in this tree):
+* RDLS's kernel `lag_subgridError` = 1 **is the word**: tau's `dH` from `q_dH_last` (the previous step's), the strong residual and the adjoint from the current `dH`. `lag_subgridError` = 2
+  also lags the strong residual and adjoint: not the word (the call stays proteus's). proteus's deck never switches it on: `RDLS.SubgridError` pins `lag = False` and aliases `dH_sge` to `dH`.
+  `engine_run.py ... rdls_lag=1` swaps in a lagging subgrid-error class (history refreshed at initialization and after each step, as `HamiltonJacobi_ASGS_opt(lag=True)` does) so that the
+  hand-written kernel runs lagged: the oracle.
+* The Python `AdvectionDiffusionReaction_ASGS(lag=True)` (`tau_last`, set from the last iterate of the previous step, then used in `tau R`) lags the whole tau, `alpha dm` and `G` included:
+  it equals the word for a constant dt on a fixed mesh and differs when the step changes (the word keeps the current `alpha`). Nothing in the mprans kernels uses it.
+* RANS2P's lag (`q_velocity_sge`, one step behind) is **not** the word: the kernel takes the adjoint's velocity (`dmom_adv_star`, RANS2P.h:3382-3383) and the strong residual's (`dmom_adv_sge`, :3311-3313) from `q_velocity_sge` too, so with the lag on the adjoint
+  lags along with tau_v; the word keeps the adjoint current. (Reported by C51 r2; a kernel change would be C0 r22's file.) RDLS `lag_subgridError = 1` is the only hand-written lag that matches, and only when a lagging subgrid-error class is swapped in.
+* **proteus's VOF and NCLS kernels have no subgrid-error lag** (no `lag_subgridError` argument): there is no hand-written run to compare the generated VOF/NCLS lag with. They are checked
+  against an independent numpy transcription of the formula (`supg_reference.py`, no code shared with the kernel) on the unit cases and on every lagged call of the real run.
+
+**Driver** (`engine_scalar.py`, `engine_run.py`): `ENGINE_TAU_LAG=1` makes the engine's VOF and NCLS lagged: `LagState` keeps the previous level's `a` (the `aOut` of the last call of the previous
+accepted step, handed over by `commit()` from `NS_base.postStep` of that model; the velocity is another model's, fixed by the time VOF/NCLS solve). Before the first step there is no
+previous level and the first step uses its own `a` (tau as unlagged). `ENGINE_LAG_REFERENCE=1` compares each lagged element residual with `supg_reference.py`. For RDLS
+(`engine_level.py`) `supported` takes `lag_subgridError` 0 and 1 and writes `q_dH`.
+
+**Measured** (Mac arm64, `conda-dev-mpich`, damBreakLevelSet T = 1 (127-128 steps), he = 0.05, pinned partition):
+* unit (`generator_test.py` 3b3, 2D random states): `aLast = a` gives the unlagged functor *bitwise* (VOF, NCLS, both shock-capturing lags, RDLS); lagged against the transcription 3.4e-16 (VOF) and
+  2.5e-16 (NCLS), unlagged control 4.0e-16 / 3.6e-16; lagged vs unlagged differ by 1.7e-1 / 1.5e-1 (the lag acts); the lagged Jacobian against central differences 2.8e-10 / 3.9e-10 (exact).
+* real run, engine VOF/NCLS lagged, `ENGINE_LAG_REFERENCE=1`: 381 VOF and 508 NCLS lagged element residuals (all calls of 128 handed-over steps) agree with the transcription to 1.8e-14 and 3.8e-13.
+  The lag changes the run by VOF 1.4e-5, NCLS 4.0e-6 (final dofs relative to proteus's unlagged run), at most 4e-5 per step for VOF, 2.8e-4 NCLS/RDLS, 4.2e-3 MCorr (relative; absolute 1.5e-6).
+* real run, RDLS `lag_subgridError` = 1, generated vs hand-written, same run: RDLS dofs per step at most 1.2e-11 (serial) and 1.3e-11 (2 ranks) relative (largest absolute 2.1e-11, field max 2.4);
+  NCLS 1.2e-11, VOF 4.3e-11, MCorr 2.4e-9 relative (5.5e-13 absolute), RANS2P p 7.9e-13 final; `check` mode, 385 RDLS calls: residual 1.3e-13 absolute (4.5e-15 of the run's largest), `q_dH` 3.5e-12, Jacobian 9.8e-14.
+  (The lag amplifies the 1e-12 `|grad phi|` difference of `rdls_proteus` from 1.7e-12 to 1.2e-11.) proteus's own lag changes the run by 2.7e-2 (VOF), 8.6e-2 (p) and one step.
+* time in the kernel calls (1 rank, T = 1, s): VOF 0.047 (proteus) / 0.08 (engine) / 0.07 (engine, lagged), NCLS 0.051 / 0.14 / 0.13, RDLS 0.047 / 0.12 (lagged: 0.12), wall 4.9 / 3.8 / 3.7; the lag costs nothing measurable (the numpy glue is the cost). Not on ceds-model: seconds-long runs.
+
+## RDLS `useExact` and MCorr porosity lifted (`engine_level.py`, `mcorr.h` `RdlsSign`; C19 lagged round, 2026-12-06)
+
+The two refusals of the RDLS/MCorr round that the spec can state. Both make a field of the point data a *per-point input* of an ordinary generated functor, so the weak form
+stays what ymf says and what is new is stated where it belongs.
+
+* **RDLS `useExact`** (proteus's cut-cell Heaviside in the sign `S = H - ImH`). With `useExact` RDLS.h builds `GeneralizedFunctions` (the moment fit of equivalent polynomials, degree 2) on the
+  element's nodal `phi_dof` and evaluates `H`, `ImH` at each point: the sharp Heaviside integrated exactly on the cut elements, and on the others the *sharp* sign `+-1` (not the
+  regularized one). That is a function of the element's nodal level set, not of the point's `phi`, so no pointwise expression states it. `make_inputs.py`'s `exact_sign` writes the variant
+  `rdls_proteus_exact` (and `_sglag`): the regularized `numpy.select(...)` of the spec's reaction, Hamiltonian and `dH` is replaced by `(Sx/2 + 1/2)`, `Sx` a per-point field read via the
+  driver, and `regularized.sign.by` becomes `exact_cut_cells` (an ask of C42: a ymf word for it). The module's `rdls_sign(nd, xn, phi_e, xref, eps, phi_q, useExact)` computes `Sx` with the same
+  equivalent_polynomials code as RDLS.h (`RdlsSign` in `mcorr.h`, `GeneralizedFunctions_mix<nS, 2, 2, nQ, 1, false>`; nQ 3-7 and 12, the degree-6 rule `useExact` makes the deck use).
+  `engine_level.py` computes `Sx` per call from `phi_dof` and `u_l2g`, the frozen `phi_ls` at the points (freezeLevelSet) and `eps = epsFact_redist h_phi`, and calls
+  `rdls_proteus_exact[_sglag]`; the faces keep `rdls_proteus` (they do not use the sign). Still refused: elliptic redistancing, 3D (the generated RDLS is read in 2D), `useExact` with another
+  point count than the above.
+* **MCorr porosity.** `r = theta (H_eps(phi + u) - H_vof)`, `dr = theta delta_eps`, the diffusion `a = eps_diff` unscaled (MCorr.h: the porosity multiplies the reaction and its
+  derivative only). `theta` is proteus's `q_porosity`, an array the flow model fills (not a function of `x` the spec could inline, as `porous_mcorr` does): the variant `mcorr_theta`
+  (`porosity_field`), fields `(phi, H_vof, theta, h_phi)`. The driver takes `mcorr` when the porosity is 1 everywhere and `mcorr_theta` otherwise. Still refused: a solid in the domain
+  (`phi_solid <= 0`, `useExact_s`) and **MCorr's own `useExact`** (the exact Heaviside of `phi + u` on cut elements, the surface Dirac in the residual of the correction, the optional
+  finite-difference Jacobian): that is not a point input (it needs `phi + u`'s nodal fit at every Newton iterate and a boundary term), and stays proteus's. (VOF's porosity is lifted in the last section.)
+* **cfl, a correction to the lag commit.** `q_cfl` of a lagged call is `|a_tau| / h` (RDLS.h's `|dH_tau| / h`): `vof.h` took the current velocity's norm. Found by the `check` run
+  against the lagging hand-written RDLS (`q_cfl` differed by a relative 1e301, i.e. the hand-written call's cfl was exactly zero where the engine's was not); `vof.h` now uses tau's velocity (the lagged one) for the cfl too. For unlagged
+  functors nothing changes (bitwise).
+
+**Driver options** (`engine_run.py`): `rdls_exact=1` sets `useExact` on RDLS's coefficients only (the deck's `SystemNumerics.useExact` would also switch MCorr's and the flow's); `porosity=a,b`
+sets the flow model's `q_porosity` to `a + (b - a) x / Lx` (VOF and MCorr read it from there). With a porosity the flow model is proteus's (`ENGINE_MODELS=vof,ncls,rdls,mcorr`; the generated
+RANS2P states none), VOF falls back to proteus, NCLS, RDLS and MCorr are the engine's.
+
+**Measured** (Mac arm64, `conda-dev-mpich`, damBreakLevelSet T = 1, he = 0.05, pinned partition; the engine's models against proteus's kernels in the same run):
+* unit (`generator_test.py` 3b4, 2D random states, 96 of 1152 elements cut): `rdls_proteus_exact` with the regularized sign is `rdls_proteus` to 4.3e-16; with `useExact` the sign is `+-1` on every uncut
+  element and differs on the cut ones, and the residual follows; `mcorr_theta` with theta = 1 is `mcorr` *bitwise*, R is linear in theta (1.5e-16), the Jacobian against central differences 3.7e-10 (theta varying).
+  The whole `generator_test.py` prints PASS (85 checks, the regeneration byte for byte).
+* RDLS `useExact` is active: proteus's own run with it differs from the regularized run by VOF 3.0e-2, NCLS 7.3e-3 (final dofs, 127 vs 128 steps). `check` mode, 385 RDLS calls: residual 6.0e-14 absolute
+  (2.1e-15 of the run's largest, 28.8), `q_numDiff_u` 7.2e-12, `q_dH` 7.1e-11, Jacobian 7.1e-14. All five models generated, per step relative to the step's field max: RDLS 7.3e-12 (1 rank, and 2 ranks 7.3e-12),
+  NCLS 7.2e-12, VOF 1.7e-11, MCorr 2.8e-10 (absolute 1.1e-13 on a correction of 2.4e-3); final step 1.2e-12. With proteus's lag on too (`rdls_lag=1`, `rdls_proteus_exact_sglag`): RDLS 8.0e-11, NCLS 7.7e-11, VOF 2.8e-10,
+  MCorr 9.1e-9 (3.5e-12 absolute); `check`, 385 calls: residual 1.8e-13 absolute, `q_cfl` identical, Jacobian 1.4e-13.
+* MCorr porosity (0.8 to 1.0 over the flume; proteus's run differs from the porosity-1 run by VOF 0.46, 122 vs 128 steps): `check`, 249 MCorr calls, all answered by the generated functor: residual 3.4e-18
+  absolute (2.6e-15 of the run's largest, 1.3e-3), `q_r` 8.4e-15, `q_n` 6.5e-14, Jacobian 4.4e-16. In the run, per step: MCorr 3.4e-10 relative (1.8e-14 absolute on 2.2e-3), RDLS 1.1e-12, NCLS 1.1e-12, VOF
+  (proteus's, rides on the others) 3.6e-12; 2 ranks the same; with `rdls_exact=1` too: MCorr 2.2e-10, RDLS 1.0e-12.
+* time in the kernel calls (1 rank, s, proteus vs engine; the generated functors alone in brackets): RDLS `useExact` 0.057 vs 0.142 (0.067), RDLS regularized 0.050 vs 0.140 (0.065) so the sign
+  fit costs ~nothing against the numpy glue; MCorr 0.026 vs 0.056 (0.020), with porosity 0.026 vs 0.056 (0.020); whole run 2.2-2.3 s vs 2.5-3.7 s. Not on ceds-model: seconds-long runs, and
+  the Mac is the CI runner (the 2-rank runs took 61-65 s wall each for 122-127 steps).
+* finer mesh (he = 0.02, T = 0.2, 31-33 steps, 1 rank): RDLS `useExact`: RDLS 4.4e-13 per step (absolute 1.1e-12), NCLS 4.4e-13, VOF 1.9e-12, MCorr 3.7e-11 (3.0e-15 absolute on 5.8e-4); kernel-call time RDLS 0.089 vs 0.196 (functor 0.099), MCorr 0.041 vs 0.078 (0.028). Porosity 0.8-1.0: RDLS 4.9e-13, VOF 2.1e-12, MCorr 5.9e-11 (2.9e-15 absolute); MCorr 0.037 vs 0.071 (0.027).
+
+## Porosity in the generated VOF, 3D RDLS, and the ymf words for both (C19 porosity round, 2026-12-08)
+
+Three lifted refusals, all with the same rule as before: the engine answers, and the numbers say how closely it agrees with proteus's kernel in the same run.
+
+* **The ymf words** (`cekees/ymf#25`; `generator/make_inputs.py` now reads them instead of patching the plain data). `regularized: {sign: {by: exact_cut_cells}}` (also `heaviside`) turns the sign of a field
+  the sub-problem reads into the read `H_<field>` (`via: driver`, the cut-cell Heaviside the driver computes), sign = 2H - 1; `lags: {theta: {via: driver}}` makes a coefficient of the model (the
+  porosity) a read the driver supplies per point. The generator's `rdls_proteus_exact[_sglag]_2d`, `mcorr_theta_2d` and `vof_theta*_2d` inputs are those words' output (the other inputs are
+  byte-identical to before). The functor reads `H = (S + 1) / 2` where it read `S`; `engine_level.py` feeds it that.
+* **Porosity in the generated VOF** (`vof_theta`, `vof_theta_unlagged`, `..._sglag`: `m = theta u`, `f = theta v u`). `engine_scalar.py` appends `q_porosity` (element points) and `ebqe_porosity_ext`
+  (exterior face points) to the fields; the porosity refusal and the asserts that stood in for it are gone, and a VOF call with `theta = 1` still takes `vof` (bitwise). The numpy reference is skipped when porous.
+* **3D RDLS**: `supported` no longer refuses `nS != 2`. The generated `rdls_proteus[_sglag]` and `rdls_proteus_exact[_sglag]` exist in 3D (`rdls_proteus*_3d.json`); `rdls_sign` already did.
+  `engine_run.py ... case=3d` runs `test/TwoPhaseFlow/damBreakLevelSet3D.py` (its flow model is proteus's 3D one: `ENGINE_MODELS=rdls`; the other models stay proteus's and the log says so).
+* **Still refused / still proteus's**: (MCorr in 3D: lifted in the 3D round below,) MCorr's own `useExact` (design note `C19_MCORR_USEEXACT_DESIGN_NOTE_2026-12-08.md`, outside the repo), a solid in the domain.
+
+**Measured** (Mac arm64, `conda-dev-mpich`, pinned partition; engine against proteus's kernels in the same run):
+* unit (`generator_test.py` 3b5, 3d): VOF with theta varying vs the hand-written VOF 1.4e-16 (2D, 1.3e-15 3D), theta = 1 bitwise `vof` / `vof_unlagged`, `aLast = a` bitwise, the lagged Jacobian vs central
+  differences 2.9e-10. 3D RDLS: vs the hand-written functor with the background diffusion 4.0e-13; `aLast = dH` bitwise the unlagged functor, another `aLast` changes the residual (0.10 relative);
+  `rdls_proteus_exact` with the regularized sign 4.3e-16, with the sharp sign (252 of 1296 tetrahedra cut by a plane through no node) it differs on the cut ones and is `+-1` on the rest. (A plane through
+  Cartesian-grid nodes trips `_calculate_permutation`'s `assert(ncount == nN - 1)` in `equivalent_polynomials.h` in a build with asserts: the test avoids it.)
+* **VOF porosity in the run** (`damBreakLevelSet`, T = 1, he = 0.05, porosity 0.8 to 1.0 over the flume, 122 steps, flow = proteus's, `ENGINE_MODELS=vof,ncls,rdls,mcorr`):
+  `check`, 1 rank: VOF 250 calls, all answered by the engine, residual 3.9e-15 absolute (1.9e-14 of the run's largest), Jacobian 1.2e-12; `q_numDiff_u` 1.4e-8 on the 8 not-lagged start-up calls
+  (porosity 1: 1.1e-8) and 2.6e-11 on the lagged ones; NCLS 371 calls, 1.7e-16; RDLS 370 calls, 5.8e-14 / Jacobian 7.4e-14; MCorr 249 calls, 2.4e-18 / 4.4e-16.
+  Per step, engine vs proteus, 1 rank: VOF 3.6e-12 (final 7.8e-13), NCLS and RDLS 1.1e-12, MCorr 3.4e-10 relative (1.8e-14 absolute on a field of 2.2e-3). 2 ranks: VOF 3.6e-12 / 2.8e-12 (rank 1 / 0),
+  NCLS 1.1e-12, every call answered on both ranks. With `rdls_exact=1`: VOF 2.8e-12, NCLS and RDLS 1.0e-12, MCorr 2.2e-10 (2.9e-14 absolute).
+  Kernel-call time, 1 rank, proteus vs engine (s): VOF 0.045 vs 0.083, NCLS 0.051 vs 0.129, RDLS 0.054 vs 0.132 (0.060 in the generated functors), MCorr 0.025 vs 0.053; whole run 2.20 vs 2.45 s; 2 ranks 61 vs 60.7 s.
+* **3D RDLS in the run** (`damBreakLevelSet3D`, he = 0.2, T = 0.2, 19 steps, 61 RDLS calls, all answered by the engine; seconds on the Mac, so not on ceds-model; the flow, VOF, NCLS and MCorr are proteus's in both runs):
+  per step, RDLS 6.9e-13 (1.8e-12 absolute on a field of 2.6), and the proteus-computed models that see it, NCLS 6.9e-13, VOF 7.2e-13, MCorr 2.9e-11, RANS 5.8e-13 to 1.0e-12. `check`, 1 rank: residual 5.7e-14 absolute
+  (3.4e-16 of the run's largest), Jacobian 2.8e-15, `q_numDiff_u` 3.9e-12, `q_dH` 2.2e-12. With `rdls_exact=1` (the sign changes the RDLS dofs by 5.8e-3 against the regularized run): 6.9e-13 per step, residual 5.7e-14, Jacobian 2.8e-15.
+  2 ranks: RDLS 6.9e-13, residual 5.7e-14 and 2.8e-14 (ranks 1 and 0), Jacobian 3.0e-15, all calls answered on both. RDLS kernel-call time 0.175 vs 0.309 s (0.204 in the functors), wall 8.98 vs 9.12 s; 2 ranks 13.88 vs 14.45 s.
+
+## 3D VOF, NCLS and MCorr in a run; a fine 3D case (row E, wave 12-09, `c19-3d`)
+
+The 3D run answers four models from generated functors: **VOF, NCLS, RDLS and MCorr** (`engine_run.py ... case=3d`, default `ENGINE_MODELS=vof,ncls,rdls,mcorr`; the flow of `damBreakLevelSet3D.py` is
+the RANS3PF family, proteus's). New generator inputs, written by `make_inputs.py` from the same ymf spec re-dimensioned to 3D (the 2D inputs and every old byte of `generated.h` are unchanged): `vof_3d`,
+`ncls_3d`, `mcorr_3d`, and `vof_unlagged_3d`, `ncls_unlagged_3d` (the start-up calls, before the shock-capturing lag switches on). `engine_scalar.py`'s point volumes are the tetrahedron's
+`|det J|`; `engine_level.py` no longer refuses MCorr in 3D. Still refused in 3D, by name: MCorr with a porosity (`mcorr_theta` has no 3D input), VOF with a porosity (the 3D `porous_vof` takes the
+porous spec's own layout, not the run's `q_porosity`: the call stays proteus's and the log says so), a solid, `useExact`.
+
+**Tolerances.** Per call (`check` mode: the engine answers each call on a copy, proteus's kernel drives the run): residual 1e-12 of the run's largest entry, Jacobian 1e-10 relative, outputs 1e-9
+relative (`q_numDiff_u` of the not-lagged start-up calls, which are tiny numbers differenced, 1e-8). Per step and final (`engine` vs `proteus`, same run): 1e-9 of the step's field maximum
+(`compare`'s gate), MCorr in addition 1e-12 absolute (its field is 1e-4 to 1e-3).
+
+**Measured** (`damBreakLevelSet3D`, he = 0.2, T = 0.2, 19 steps, Mac arm64, pinned partition; engine vs proteus in the same run):
+* `check`, 1 rank: all calls answered (VOF 43, NCLS 61, RDLS 61, MCorr 42); residual relative to the run's largest 1.3e-14 / 3.0e-16 / 3.4e-16 / 3.7e-15; Jacobian 1.3e-12 / 4.0e-16 / 2.8e-15 / 3.9e-16.
+* per step, 1 rank: VOF 7.2e-13, NCLS 6.9e-13, RDLS 6.9e-13, MCorr 2.9e-11 (7.6e-15 absolute, field 9.8e-4); final step the same except MCorr 2.9e-12. 2 ranks: 7.3e-13 / 6.9e-13 / 6.9e-13 / 3.1e-11 (7.3e-15), all answered on both ranks.
+* unit (`generator_test.py`): 3D VOF / NCLS / MCorr vs the hand-written functors 0 / 1.4e-16 / 8.8e-17 (random tetrahedra), not-lagged = lagged-with-its-own-viscosity bitwise in 3D, `generated.h` = the generator's output.
+
+**Fine case** (ceds-model, 192 cores shared with CI: load 28 to 48 during the runs; `proteus-ci-main` env, extensions rebuilt in the tree first): he = 0.05 (86 867 nodes, 498 702 tetrahedra, about
+1 800 nodes per rank), T = 0.2, 47 steps, 48 ranks, pinned partition; three runs of 18 to 20 minutes (proteus, engine, check):
+* `check` (all 48 ranks print; the two shown are 0 and 47): VOF 143 calls, NCLS 189, RDLS 145, MCorr 98, **every call answered by the engine on every rank**. Residual relative to the run's largest: VOF 1.4e-14 to 1.8e-14, NCLS 3.8e-16
+  to 4.4e-16, RDLS 3.0e-16 to 4.2e-16, MCorr 2.4e-15 to 2.7e-15. Jacobian: VOF 6.9e-12 (the 8 not-lagged start-up calls; 4.4e-16 on the lagged ones), NCLS 5.5e-16, RDLS 8.9e-16, MCorr 4.5e-16.
+* engine vs proteus per step, worst over the 48 ranks (worst step; final step): VOF 2.1e-12 (1.6e-12), NCLS 4.4e-13 (4.0e-13), RDLS 4.4e-13 (4.0e-13), MCorr 7.5e-11 (1.5e-11; 1.2e-15 absolute on a field of 1.4e-4). The
+  proteus-computed flow (4 fields) sees it at 3.5e-13 to 3.1e-12. All within the stated tolerances.
+* **Kernel-call time** (residual + Jacobian calls, s, the rank's own, worst rank; proteus's C++ kernel vs the engine): VOF 16.8 vs 15.5, NCLS 18.3 vs 20.7, RDLS 9.5 vs 13.8 (5.6 in the generated functors), MCorr 5.4 vs 6.0
+  (2.0 in the functors). The four models' kernel calls are 50 s of a 1 152 s run (4%) in proteus, 56 s of 1 059 s with the engine: the flow's RANS3PF assembly and solves are the other 96%. The engine's numpy glue
+  (scatter into the CSR arrays, point data) costs what the C++ kernels save on VOF and loses on NCLS/RDLS/MCorr, as in 2D; the two wall times differ by the run-to-run noise of a shared machine (the engine run
+  was the lighter one), not by the kernels.
+* he = 0.1 (8 ranks, 30 steps): VOF 1.2e-12, NCLS 6.5e-13, RDLS 6.5e-13, MCorr 9.2e-11 (4.1e-15 absolute); 88 / 118 / 94 / 64 calls all answered; kernel-call time VOF 5.2 vs 4.5, NCLS 5.9 vs 6.1, RDLS 3.3 vs 3.8, MCorr 1.8 vs 1.7 s of 184 vs 173 s.

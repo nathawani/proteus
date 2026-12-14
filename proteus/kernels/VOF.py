@@ -4,6 +4,7 @@ An optimized volume-of-fluid  transport module
 """
 import numpy as np
 from proteus import cmeshTools
+from proteus import BoundaryKinds
 from math import fabs
 import proteus
 from proteus import cfemIntegrals, Quadrature, Norms, Comm
@@ -102,7 +103,10 @@ class NumericalFlux(proteus.NumericalFlux.Advection_DiagonalUpwind_Diffusion_IIP
             getAdvectiveFluxBoundaryConditions,
             getDiffusiveFluxBoundaryConditions)
 
-class RKEV(proteus.TimeIntegration.SSP):
+from proteus.kernels.SSPStages import SSPStageState
+
+
+class RKEV(SSPStageState, proteus.TimeIntegration.SSP):
     from proteus import TimeIntegration
     """
     Wrapper for SSPRK time integration using EV
@@ -403,6 +407,12 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
     def attachModels(self, modelList):
         # self
         self.model = modelList[self.modelIndex]
+        # the coupled fields below are bare quadrature arrays: the models must share one rule (TADR.checkCoupledQuadrature)
+        from proteus.kernels.TADR import checkCoupledQuadrature
+        if self.LS_modelIndex is not None:
+            checkCoupledQuadrature(self.model, 'VOF', modelList[self.LS_modelIndex], 'level set model')
+        if self.V_model is not None:
+            checkCoupledQuadrature(self.model, 'VOF', modelList[self.V_model], 'flow model')
         # redistanced level set
         if self.RD_modelIndex is not None:
             self.rdModel = modelList[self.RD_modelIndex]
@@ -568,6 +578,8 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
 
 
 class LevelModel(proteus.Transport.OneLevelTransport):
+    # per-face boundary kinds (BoundaryKinds); the kernel has no force-strong flag, it reads isDOFBoundary_u per face point
+    implementsBoundaryKinds = True
     nCalls = 0
 
     def __init__(self,
@@ -599,6 +611,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
                  bdyNullSpace=False):
         if coefficients.useExact_s:
             self.hasCutCells=True
+        self._useExactAtConstruction = bool(coefficients.useExact_s)
         self.auxiliaryCallCalculateResidual = False
         #
         # set the objects describing the method and boundary conditions
@@ -913,9 +926,13 @@ class LevelModel(proteus.Transport.OneLevelTransport):
                              self.nElementBoundaryQuadraturePoints_elementBoundary,
                              compKernelFlag)
 
-        self.forceStrongConditions = False
-        if self.forceStrongConditions:
-            self.dirichletConditionsForceDOF = DOFBoundaryConditions(self.u[0].femSpace, dofBoundaryConditionsSetterDict[0], weakDirichletConditions=False)
+        self.forceStrongConditions = False  # the coefficients' flag has been ignored since the force-strong path was switched off
+        # per-face boundary kinds (BoundaryKinds): a declared setter replaces the rows of the dofs of its 'strong' faces; the
+        # kernel reads isDOFBoundary_u as the weak faces and the strong ones (BoundaryKinds.kernelIsDOFBoundary)
+        self.declaredBoundaryKinds = BoundaryKinds.declaresKinds(dofBoundaryConditionsSetterDict.get(0))
+        if self.declaredBoundaryKinds:
+            self.forceStrongConditions = True
+            self.dirichletConditionsForceDOF = BoundaryKinds.strongRowsFromDeclared(self, dofBoundaryConditionsSetterDict, [0])[0]
 
         if self.movingDomain:
             self.MOVING_DOMAIN = 1.0
@@ -1260,7 +1277,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["elementBoundaryLocalElementBoundariesArray"] = self.mesh.elementBoundaryLocalElementBoundariesArray
         argsDict["ebqe_velocity_ext"] = self.coefficients.ebqe_v
         argsDict["ebqe_porosity_ext"] = self.coefficients.ebqe_porosity
-        argsDict["isDOFBoundary_u"] = self.numericalFlux.isDOFBoundary[0]
+        argsDict["isDOFBoundary_u"] = BoundaryKinds.kernelIsDOFBoundary(self, 0)
         argsDict["ebqe_bc_u_ext"] = self.numericalFlux.ebqe[('u', 0)]
         argsDict["isFluxBoundary_u"] = self.ebqe[('advectiveFlux_bc_flag', 0)]
         argsDict["ebqe_bc_flux_u_ext"] = self.ebqe[('advectiveFlux_bc', 0)]
@@ -1348,7 +1365,22 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         if self.globalResidualDummy is None:
             self.globalResidualDummy = np.zeros(r.shape, 'd')
 
+    def _checkUseExactUnchanged(self):
+        """Refuse a ``useExact_s`` that is not what it was when the model was built (``getJacobian`` calls it; the residual alone is
+        harmless, as in RANS2P, whose guard this is).
+
+        With ``useExact_s`` the edge-based ghost-penalty couplings across the faces of cut cells are in the Jacobian's sparsity
+        pattern (``hasCutCells``, decided when the model is built). Set afterwards, the Jacobian scatters them into a pattern that has no
+        slot for them. Set it in the Coefficients' arguments."""
+        built = getattr(self, '_useExactAtConstruction', None)
+        if built is not None and bool(self.coefficients.useExact_s) != built:
+            raise RuntimeError(
+                "VOF: coefficients.useExact_s is %s and was %s when the model was built; it fixes the Jacobian's "
+                "sparsity pattern (the ghost-penalty couplings of the cut cells), so set it in the Coefficients' "
+                "arguments, before the model is built" % (bool(self.coefficients.useExact_s), built))
+
     def getJacobian(self, jacobian):
+        self._checkUseExactUnchanged()
         cfemIntegrals.zeroJacobian_CSR(self.nNonzerosInJacobian,
                                        jacobian)
 
@@ -1399,7 +1431,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["elementBoundaryLocalElementBoundariesArray"] = self.mesh.elementBoundaryLocalElementBoundariesArray
         argsDict["ebqe_velocity_ext"] = self.coefficients.ebqe_v
         argsDict["ebqe_porosity_ext"] = self.coefficients.ebqe_porosity
-        argsDict["isDOFBoundary_u"] = self.numericalFlux.isDOFBoundary[0]
+        argsDict["isDOFBoundary_u"] = BoundaryKinds.kernelIsDOFBoundary(self, 0)
         argsDict["ebqe_bc_u_ext"] = self.numericalFlux.ebqe[('u', 0)]
         argsDict["isFluxBoundary_u"] = self.ebqe[('advectiveFlux_bc_flag', 0)]
         argsDict["ebqe_bc_flux_u_ext"] = self.ebqe[('advectiveFlux_bc', 0)]

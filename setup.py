@@ -1,4 +1,4 @@
-import sys, os
+import sys, os, glob
 import platform
 import subprocess
 import setuptools
@@ -897,27 +897,27 @@ EXTENSIONS_TO_BUILD = [
               extra_compile_args=['-std=c++20']+PROTEUS_EXTRA_COMPILE_ARGS + PROTEUS_PETSC_EXTRA_COMPILE_ARGS+PROTEUS_OPT,
               extra_link_args=PROTEUS_EXTRA_LINK_ARGS + PROTEUS_PETSC_EXTRA_LINK_ARGS,
     ),
-    # Extension("flcbdfWrappers",["proteus/flcbdfWrappers.pyx"],
-    #           language="c++",
-    #           depends=["proteus/flcbdfWrappers.pxd"],
-    #           define_macros=[('PROTEUS_SUPERLU_H',PROTEUS_SUPERLU_H),
-    #                          ('CMRVEC_BOUNDS_CHECK',1),
-    #                          ('MV_VECTOR_BOUNDS_CHECK',1),
-    #                          ('PETSCVEC_BOUNDS_CHECK',1),
-    #                          ('F77_POST_UNDERSCORE',1),
-    #                          ('USE_BLAS',1)],
-    #           include_dirs=['proteus',
-    #                         numpy.get_include(),
-    #                         PROTEUS_SUPERLU_INCLUDE_DIR,
-    #                         PROTEUS_DAETK_INCLUDE_DIR,
-    #                         PROTEUS_HDF5_INCLUDE_DIR] + \
-    #           PROTEUS_PETSC_INCLUDE_DIRS + \
-    #           PROTEUS_MPI_INCLUDE_DIRS,
-    #           library_dirs=[PROTEUS_DAETK_LIB_DIR]+PROTEUS_PETSC_LIB_DIRS+PROTEUS_MPI_LIB_DIRS+PROTEUS_HDF5_LIB_DIRS,
-    #           libraries=['hdf5','stdc++','m',PROTEUS_DAETK_LIB]+PROTEUS_PETSC_LIBS+PROTEUS_MPI_LIBS+PROTEUS_HDF5_LIBS,
-    #           extra_link_args=PROTEUS_EXTRA_LINK_ARGS + PROTEUS_PETSC_EXTRA_LINK_ARGS,
-    #           extra_compile_args=PROTEUS_EXTRA_COMPILE_ARGS + PROTEUS_PETSC_EXTRA_COMPILE_ARGS+PROTEUS_OPT,
-    # ),
+    # FLCBDF (fixed-leading-coefficient BDF, from Daetk) on PETSc vectors: experimental/flcbdf holds the wrapper and the 23
+    # sources of the closure of FLCBDF_lite (README there); proteus.TimeIntegration.FLCBDF and StepControl.FLCBDF_controller
+    # import it. Back in the build 2026-11-30 (C14 decision D10): the partition-crossing hot start (M1) includes it and
+    # test_flcbdf_small_dt stops skipping.
+    Extension("flcbdfWrappers",
+              sources=['experimental/flcbdf/flcbdfWrappers.pyx'] + sorted(glob.glob('experimental/flcbdf/daetk/*.cpp')),
+              language="c++",
+              depends=["experimental/flcbdf/flcbdfWrappers.pxd"] + glob.glob('experimental/flcbdf/daetk/*.h'),
+              define_macros=[('F77_POST_UNDERSCORE', 1),
+                             ('USE_BLAS', 1),
+                             ('CMRVEC_BOUNDS_CHECK', 1),
+                             ('MV_VECTOR_BOUNDS_CHECK', 1),
+                             ('PETSCVEC_BOUNDS_CHECK', 1),
+                             ('FLCBDF_QUIET', 1),
+                             ('NPY_NO_DEPRECATED_API', 'NPY_1_7_API_VERSION')],
+              include_dirs=['experimental/flcbdf/daetk', numpy.get_include()] + PROTEUS_PETSC_INCLUDE_DIRS + PROTEUS_MPI_INCLUDE_DIRS,
+              library_dirs=PROTEUS_PETSC_LIB_DIRS+PROTEUS_MPI_LIB_DIRS,
+              libraries=['stdc++','m']+PROTEUS_PETSC_LIBS+PROTEUS_MPI_LIBS,
+              extra_compile_args=['-std=c++20', '-Wno-deprecated-declarations']+PROTEUS_EXTRA_COMPILE_ARGS + PROTEUS_PETSC_EXTRA_COMPILE_ARGS+PROTEUS_OPT,
+              extra_link_args=PROTEUS_EXTRA_LINK_ARGS + PROTEUS_PETSC_EXTRA_LINK_ARGS,
+    ),
     Extension(
         'kernels.cCLSVOF',
         sources=['proteus/kernels/CLSVOF.cpp'],
@@ -1143,7 +1143,7 @@ def setup_given_extensions(extensions):
     # classifiers, python floor, dependencies, extras, the `pro` console script) lives in pyproject.toml's
     # [project] table. The version stays here: RELEASE.md names the three files
     # that carry it, and [project] declares it dynamic.
-    setup(version='2.0.0rc3',
+    setup(version='2.0.0rc4',
           packages = ['proteus',
                       'proteus.fenton',
                       'proteus.kernels',
@@ -1216,6 +1216,15 @@ def setup_extensions_in_parallel(nprocs):
         sys.stderr.write('proteus setup.py: %d of %d extensions failed to build: %s\n'
                          % (len(failed), len(EXTENSIONS), ', '.join(sorted(n for n, _ in failed))))
         sys.exit(1)
+
+# Notebooks are stored without outputs (.gitattributes): point this clone's git at the stripper, so nobody
+# has to set it up by hand. Here, not in build_ext, so it runs once per build; never fails the build.
+_here = os.path.dirname(os.path.abspath(__file__))
+if os.path.exists(os.path.join(_here, '.git')) and not os.environ.get('PROTEUS_NO_NOTEBOOK_FILTER'):
+    try:
+        subprocess.run([sys.executable, os.path.join('tools', 'strip_notebook.py'), '--install'], cwd=_here)
+    except OSError as e:
+        sys.stderr.write('proteus setup.py: could not set up the notebook git filter: %s\n' % e)
 
 import logging, multiprocessing
 logging.basicConfig(force=True,level=logging.INFO)

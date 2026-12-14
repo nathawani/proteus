@@ -13,7 +13,8 @@ input, ``<outdir>/<stem>.archive.ymf`` -- is the input as realized,
 followed by ``outputs``: one per discretization and mesh, keyed by a hash
 of the part of the input that produced it (see ymf.closure). Each holds
 the transformations that produced it (strong form -> ADR form -> Proteus's
-discrete problem -> solve), the L2 errors against the exact solution, and
+discrete problem -> the weak form it solves -> solve), the L2 errors against
+the exact solution, and
 the approximation itself, its arrays in ``<stem>_<digest>.h5`` beside the
 archive or, with ``--inline``, in the archive.
 
@@ -27,8 +28,17 @@ run the files here.
 Like make, it computes only the outputs the archive lacks. ``--cells`` and
 ``--levels`` override the discretizations' ``mesh``, and the archive
 records the override. ``--check`` reruns the outputs already there too, and
-compares each to its record: the ADR form, the errors and every array,
-bitwise. A match is noted under ``reproduced``. A difference is refused,
+compares each to its record: the ADR form, the weak form, the errors and every
+array, bitwise.
+
+The weak form is part of the closure (``discrete_to_weak``): every output
+records the weak form Proteus solved -- Galerkin, weak Dirichlet, or
+SUPG/PSPG with its tau, constants and terms -- derived by :mod:`proteus.cli.weak`,
+the same entry ``pro weak`` writes for the spec, whether or not the input had
+one. A weak form the input has is compared with it before anything runs, and a
+disagreement stops the run. An archive without the record (one an earlier
+version wrote) gets it added on the next run, with no solve; the archive does
+not claim ``ymf_state: closed`` until every output has one. A match is noted under ``reproduced``. A difference is refused,
 with the differences listed, unless ``--keep-different`` keeps the rerun
 as a second output, ``<key>~2``.
 
@@ -111,6 +121,25 @@ def stabilization_of(doc, discretization):
     return (weak.get("stabilization_method") or "none").strip().lower()
 
 
+def weak_record(doc, problem, entry, env=None):
+    """``(record, disagreements)``: the weak form Proteus solves for one discretization, as ``discrete_to_weak``
+    holds it (without ``by``), and what the input's own weak form for it states that differs (empty if it states
+    none, or agrees)."""
+    from ymf import closure
+    from . import weak
+    derived = weak.derive(doc, problem, stabilization_of(doc, entry))
+    given = closure.used_weak_form(doc, entry)
+    record = {"weak_form": derived}
+    if given is not None:
+        record["input_weak_form"] = str(given["label"])
+    return record, weak.agreement(derived, given)
+
+
+def weak_step(record, env):
+    """The ``discrete_to_weak`` transformation of an output."""
+    return dict({"by": "proteus.cli.weak %s" % env["proteus"]}, **record)
+
+
 def software():
     """Versions of everything the result depends on."""
     import numpy
@@ -128,7 +157,9 @@ def software():
             "proteus": proteus.__version__, "proteus_git": commit(proteus),
             "sympy": sympy.__version__, "numpy": numpy.__version__,
             "python": platform.python_version(), "platform": platform.platform(),
-            "threads": {v: os.environ[v] for v in THREADS}, "ranks": _ranks()}
+            # .get: the pin above runs once, at import; a variable removed after that
+            # (a test's monkeypatch undoing its own setenv, say) is recorded as unset
+            "threads": {v: os.environ.get(v) for v in THREADS}, "ranks": _ranks()}
 
 
 def _ranks():
@@ -138,6 +169,16 @@ def _ranks():
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def shown(path):
+    """A path as printed: relative to the working directory when it is inside it, else absolute."""
+    full = os.path.abspath(path)
+    try:
+        relative = os.path.relpath(full)
+    except ValueError:            # another drive (Windows)
+        return full
+    return full if relative == os.pardir or relative.startswith(os.pardir + os.sep) else relative
 
 
 # --- one output ----------------------------------------------------------------
@@ -180,7 +221,9 @@ def run_arguments(doc, problem, name, realization):
             "tolerance": solver.get("tolerance"),
             "max_iterations": solver.get("max_iterations"),
             "linear_solver": solver.get("linear_solver"),
-            "petsc_options": solver.get("petsc_options")}
+            "petsc_options": solver.get("petsc_options"),
+            # the degree the spec states for the element and facet rules; absent, 2k + 2
+            "quadrature": (entry.get("quadrature") or {}).get("degree")}
 
 
 def emit(doc, problem, name, realization, outdir, files, key, archive, base=None):
@@ -205,14 +248,15 @@ def with_paths_from(problem, base):
 
 
 def solve(doc, problem, name, realization, outdir, files, inline, env, mesh=None,
-          base=None):
+          base=None, weak=None):
     """Run one discretization on one realization; return its output record.
 
     ``mesh`` is the prefix of a region's mesh files, already made
     (:mod:`proteus.cli.ymfmesh`); None meshes as part of the solve.
 
     ``files`` names what Proteus writes (``<files>.h5``); the .ymf it writes
-    beside it is dropped, since the archive holds the record.
+    beside it is dropped, since the archive holds the record. ``weak`` is the
+    weak form it solves (:func:`weak_record`), recorded beside the discrete problem.
     """
     from proteus import ADRProblem, Profiling, runtime
     from ymf.archive import inline_domain, read_ymf
@@ -234,7 +278,8 @@ def solve(doc, problem, name, realization, outdir, files, inline, env, mesh=None
     if stabilization == "supg/pspg":          # run() solved it pressure first
         velocity, pressure = ADRProblem.velocity_pressure(problem)
         solved = ADRProblem.reorder(problem, [pressure] + velocity)
-    discrete = dict(ADRProblem.describe(solved, ns.nList[0]), stabilization=stabilization)
+    discrete = dict(ADRProblem.describe(solved, ns.nList[0], ns.modelList[0].levelModelList[-1]),
+                    stabilization=stabilization)
 
     # The record Proteus wrote beside its .h5, on rank 0 once every rank
     # has finished writing: rank 0 reads it, and every rank gets the output.
@@ -253,6 +298,7 @@ def solve(doc, problem, name, realization, outdir, files, inline, env, mesh=None
             "strong_to_adr": {"by": "ymf.symbolic %s" % env["ymf"], "adr": problem},
             "adr_to_discrete": dict({"by": "proteus.ADRProblem %s" % env["proteus"]},
                                     **discrete),
+            "discrete_to_weak": weak_step(weak, env),
             "solve": {"by": env, "created": now()},
         },
         "storage": "inline" if inline else files + ".h5",
@@ -268,9 +314,12 @@ def differences(recorded, rerun, outdir):
     import numpy
     from ymf.archive import domain_arrays
     out = []
-    for step, what in (("strong_to_adr", "the ADR form"), ("dispatch", "the dispatch")):
+    for step, what in (("strong_to_adr", "the ADR form"), ("discrete_to_weak", "the weak form"),
+                       ("dispatch", "the dispatch")):
         a = recorded["transformations"].get(step)
         b = rerun["transformations"].get(step)
+        if step == "discrete_to_weak" and a is None:
+            continue              # an archive from before the record: --check adds it, see add_weak_form
         a, b = [{k: v for k, v in (x or {}).items() if k != "by"} for x in (a, b)]
         if a != b:
             out.append("%s differs" % what)
@@ -298,6 +347,18 @@ def differences(recorded, rerun, outdir):
                    "expected to reproduce bitwise" % (ranks[0], "" if ranks[0] == 1 else "s",
                                                       ranks[1]))
     return out
+
+
+def add_weak_form(output, record, env):
+    """Give an output of an ADR form, or of a dispatch, that predates the record its ``discrete_to_weak`` (derived
+    from the input, or from the dispatch, so no solve is needed); True if it was added."""
+    steps = output["transformations"]
+    if ("adr_to_discrete" not in steps and "dispatch" not in steps) or "discrete_to_weak" in steps:
+        return False
+    steps["discrete_to_weak"] = weak_step(record, env)
+    if "dispatch" in steps:
+        steps["discrete_to_weak"]["by"] = "proteus.DispatchWeak %s" % env["proteus"]
+    return True
 
 
 def discard(output, outdir):
@@ -395,6 +456,7 @@ def split_blockers(doc, entry):
         return ["%s, and the dispatch refuses it: %s" % (head, e)]
     try:
         precheck(doc, found, split_problem(doc, name))
+        split_weak_record(found)
     except (DispatchError, SymbolicError) as e:
         # what the run would be refused on, said before anything runs
         return ["%s. It dispatches to %s, and cannot run: %s" % (head, dispatches_to(found), e)]
@@ -414,6 +476,18 @@ def _listed(value):
     return value if isinstance(value, list) else [value]
 
 
+def split_weak_record(found):
+    """The weak form each sub-problem of a dispatched discretization solves (proteus.DispatchWeak), as
+    ``discrete_to_weak`` holds it (without ``by``); a ValueError is a DispatchError: a blend of taus, or a module the
+    weak-form table lacks, is refused before anything runs."""
+    from proteus import DispatchWeak
+    from proteus.Dispatch import DispatchError
+    try:
+        return {"weak_forms": DispatchWeak.weak_forms(found)}
+    except ValueError as e:
+        raise DispatchError(str(e)) from None
+
+
 def solve_split(doc, name, realization, outdir, files, env):
     """Run one split discretization on one realization from its dispatch,
     through the deck machinery (proteus.DispatchRun); return its output
@@ -429,6 +503,7 @@ def solve_split(doc, name, realization, outdir, files, env):
     Profiling.verbose = False
     found = dispatch(doc, name)
     split = split_problem(doc, name)
+    weak = split_weak_record(found)
     opts = runtime.RunOptions(dataDir=outdir)
     cwd = os.getcwd()
     os.chdir(outdir)
@@ -452,6 +527,7 @@ def solve_split(doc, name, realization, outdir, files, env):
                              **_plain(found.as_dict())),
             "realize": dict({"by": "proteus.DispatchRun %s" % env["proteus"]},
                             **_plain(realized.record)),
+            "discrete_to_weak": dict({"by": "proteus.DispatchWeak %s" % env["proteus"]}, **_plain(weak)),
             "solve": {"by": env, "created": now()},
         },
         "storage": files + ".h5",
@@ -468,12 +544,16 @@ def _plain(value):
     return value
 
 
-def blockers(doc, problem, entry):
+def blockers(doc, problem, entry, stale_ok=False):
     """Why one discretization cannot close in this run: what ymf says it
     lacks (with ymf's hints), then what Proteus cannot run. Empty if it can.
+    A weak form the input has that differs from the one Proteus solves is a
+    reason too, unless ``stale_ok`` (``--stale-ok``: the caller knows the
+    generated weak form is out of date, and the archive records the one solved).
     """
     from ymf.discretizations import missing
-    from proteus.ADRProblem import STABILIZATIONS, linear_solver_choice, parallel_periodic
+    from proteus.ADRProblem import (STABILIZATIONS, linear_solver_choice, parallel_periodic,
+                                    weak_dirichlet)
     name = entry["name"]
     domain = doc["model"]["strong_form"].get("domain")
     try:
@@ -504,10 +584,17 @@ def blockers(doc, problem, entry):
         linear_solver_choice(problem, spaces, solver.get("linear_solver"),
                              solver.get("petsc_options"))
         parallel_periodic(problem, spaces)
+        weak_dirichlet(problem, spaces)
     except ValueError as e:
         # running it with another solver would not be what it asks for
         return ["%s: %s" % (name, e)]
-    return []
+    # the weak form Proteus will solve, and the input's own, where it has one: they must agree
+    from ymf.symbolic import SymbolicError
+    try:
+        _, disagreements = weak_record(doc, problem, entry)
+    except (ValueError, SymbolicError) as e:
+        return ["%s: the weak form it solves cannot be derived: %s" % (name, e)]
+    return [] if stale_ok else ["%s: %s" % (name, d) for d in disagreements]
 
 
 def main(argv=None, prog="ymf_run", mesh_only=False):
@@ -657,7 +744,7 @@ def _run(args, prog, mesh_only, comm):
 
     outputs, stale = closure.partition(doc, outputs)
     if stale:
-        print("%s holds outputs of an earlier version of the input:" % archive)
+        print("%s holds outputs of an earlier version of the input:" % shown(archive))
         for key, why in stale.items():
             print("  %s: %s" % (key, why))
         if not args.prune:
@@ -686,7 +773,7 @@ def _run(args, prog, mesh_only, comm):
         print("\n%s -- left out (--ignore): %s" % (name, "; ".join(reasons)))
     split = [d for d in split if d["name"] not in dict(blocked)]
 
-    print("%s: %s" % (args.input, doc["model"]["name"]))
+    print("%s: %s" % (shown(args.input), doc["model"]["name"]))
     env = software()
     planned = list(closure.planned_outputs(doc))
     new, refused = [], []
@@ -711,7 +798,7 @@ def _run(args, prog, mesh_only, comm):
     runnable, blocked = [], []
     for name in selected:
         entry = next(d for d in doc["solution_paths"]["discretizations"] if d["name"] == name)
-        reasons = blockers(doc, problem, entry)
+        reasons = blockers(doc, problem, entry, stale_ok=args.stale_ok)
         if reasons:
             blocked.append((name, reasons))
         else:
@@ -769,6 +856,9 @@ def _run(args, prog, mesh_only, comm):
 
     for name, entry, mine in runnable:
         method = stabilization_of(doc, entry)
+        weak, differing = weak_record(doc, problem, entry)
+        for d in differing if args.stale_ok else ():
+            print("note (--stale-ok): %s: %s" % (name, d))
         spaces = element_spaces(problem, entry.get("finite_element") or {})
         print("\n%s -- %s%s" % (name, ", ".join("%s %s%d" % (c, f, o)
                                                 for c, (f, o) in spaces.items()),
@@ -776,7 +866,10 @@ def _run(args, prog, mesh_only, comm):
         rows = []
         for key, realization in mine:
             if key in outputs and not args.check:
-                rows.append((key, realization, outputs[key], "in the archive"))
+                status = "in the archive"
+                if add_weak_form(outputs[key], weak, env):
+                    status += ", weak form added"
+                rows.append((key, realization, outputs[key], status))
                 continue
             n = 1
             while ("%s~%d" % (key, n) if n > 1 else key) in outputs:
@@ -785,7 +878,7 @@ def _run(args, prog, mesh_only, comm):
             output = solve(doc, problem, name, realization, outdir,
                            closure.file_stem(stem, slot), args.inline, env,
                            mesh=mesh_of.get(key),
-                           base=os.path.dirname(os.path.abspath(args.input)))
+                           base=os.path.dirname(os.path.abspath(args.input)), weak=weak)
             if key not in outputs:
                 outputs[key] = output
                 new.append(key)
@@ -797,6 +890,7 @@ def _run(args, prog, mesh_only, comm):
                     discard(output, outdir)
                 outputs[key].setdefault("reproduced", []).append(
                     {"created": output["transformations"]["solve"]["created"], "by": env})
+                add_weak_form(outputs[key], weak, env)
                 rows.append((key, realization, outputs[key], "reproduced, bitwise"))
             elif args.keep_different:
                 outputs[slot] = output
@@ -826,11 +920,15 @@ def _run_split(args, doc, entry, planned, outputs, new, refused, outdir, stem, e
     from ymf import closure
     from proteus.Dispatch import dispatch
     name = entry["name"]
-    print("\n%s -- split, dispatched to %s" % (name, dispatches_to(dispatch(doc, name))))
+    found = dispatch(doc, name)
+    print("\n%s -- split, dispatched to %s" % (name, dispatches_to(found)))
+    weak = split_weak_record(found)
     for key, realization in [(k, r) for k, n, r in planned if n == name]:
         mesh = ", ".join("%s %s" % (k, v) for k, v in realization.items())
         if key in outputs and not args.check:
-            print("  %s  %s  in the archive" % (mesh, key.split("/")[-1]))
+            print("  %s  %s  in the archive%s" % (mesh, key.split("/")[-1],
+                                                 ", weak form added" if add_weak_form(outputs[key], weak, env)
+                                                 else ""))
             continue
         n = 1
         while ("%s~%d" % (key, n) if n > 1 else key) in outputs:
@@ -849,6 +947,7 @@ def _run_split(args, doc, entry, planned, outputs, new, refused, outdir, stem, e
                     discard(output, outdir)
                 outputs[key].setdefault("reproduced", []).append(
                     {"created": output["transformations"]["solve"]["created"], "by": env})
+                add_weak_form(outputs[key], weak, env)
                 status = "reproduced, bitwise"
             elif args.keep_different:
                 outputs[slot] = output
@@ -868,13 +967,14 @@ def _finish(args, comm, archive, doc, outputs, new, refused, outdir):
     from ymf import closure
     from ymf.cli import archive2xmf
     if comm.isMaster():
-        closure.write(archive, doc, outputs)
+        # records the weak form of every ADR-form output, so the archive may claim closed (ymf >= 0.3.6)
+        closure.write(archive, doc, outputs, weak_forms=True)
         if new:
             archive2xmf(archive, outdir, new)
     comm.barrier()
     from ymf.state import reached
-    state, why = reached(dict(doc, outputs=outputs))
-    print("\nwrote %s: %d outputs, %d new; ymf_state: %s" % (archive, len(outputs),
+    state, why = reached(dict(doc, outputs=outputs), weak_forms=True)
+    print("\nwrote %s: %d outputs, %d new; ymf_state: %s" % (shown(archive), len(outputs),
                                                             len(new), state))
     if refused:
         print("\nNOT REPRODUCED (--keep-different keeps a differing rerun):")
@@ -882,8 +982,8 @@ def _finish(args, comm, archive, doc, outputs, new, refused, outdir):
             print("  %s\n    %s" % (key, "\n    ".join(found)))
         return 1
     if args.check:
-        print("every rerun reproduced its record: same ADR form or dispatch, same "
-              "errors, every array bitwise identical")
+        print("every rerun reproduced its record: same ADR form or dispatch, same weak "
+              "form, same errors, every array bitwise identical")
     # 0 only when every run succeeded and the archive is closed. Which
     # non-zero code means what is still to be defined (PROTEUS_2.0_TASK_LIST).
     if state != "closed":

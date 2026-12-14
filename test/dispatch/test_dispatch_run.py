@@ -78,6 +78,16 @@ CASES = {
                          "final_time=0.03 dt_output=0.01 he=0.08 genMesh=True", "dambreak_short.ymf",
                          "level_set_five -- split, dispatched to flow RANS2P, vof VOF, ncls NCLS, rdls RDLS, "
                          "mcorr MCorr", "velocity_t4"),
+    # the deck's eb_penalty_constant 1e6 as the weak velocity condition's `penalty` (no proteus: hint): C5 part 7
+    "damBreakLevelSet_weak_penalty": ("TwoPhaseFlow", "damBreakLevelSet.py", "--TwoPhaseFlow",
+                                      "final_time=0.03 dt_output=0.01 he=0.08 genMesh=True", "dambreak_short_weak.ymf",
+                                      "level_set_five -- split, dispatched to flow RANS2P, vof VOF, ncls NCLS, rdls "
+                                      "RDLS, mcorr MCorr", "velocity_t4"),
+    "damBreak_projection_weak_penalty": ("TwoPhaseFlow", "damBreak.py", "--TwoPhaseFlow",
+                                         "final_time=0.03 dt_output=0.01 he=0.08 genMesh=True",
+                                         "dambreak_short_projection_weak.ymf",
+                                         "clsvof_projection -- split, dispatched to clsvof CLSVOF, flow RANS3PF, "
+                                         "pressureInc PresInc, pressure Pres, pressureInit PresInit", "velocity_t4"),
     # the same deck with interface=1: RANS2P and CLSVOF. The spec's atmosphere (p = 0, no flux, φ signed + where flow
     # enters) is setAtmosphere, which sets no CLSVOF data; the deck has the same boundary
     "damBreakLevelSet_clsvof": ("TwoPhaseFlow", "damBreakLevelSet.py", "--TwoPhaseFlow",
@@ -140,6 +150,32 @@ CASES = {
     # y = 0, 2 (the deck's Dirichlet nodes), nothing else
     "santos_step": ("SWFlow", "santos_step.py", "--SWEs", "sw_model=0 final_time=0.5 dt_output=0.1",
                     "santos_step.ymf", "convex_limited -- split, dispatched to swe SW2DCV", "h_u_t6"),
+    # the same wave with the dispersive model (sw_model 1): h w starts from an expression in the model's coefficients
+    "santos_step_dispersive": ("SWFlow", "santos_step.py", "--SWEs", "sw_model=1 final_time=0.5 dt_output=0.1",
+                               "santos_step_dispersive.ymf",
+                               "relaxed_convex_limited -- split, dispatched to gn GN_SW2DCV", "h_u_t6"),
+    # the conical island (Briggs's case C) with the dispersive model: a bed that is a function of the radius, the discharge
+    # stated on both pairs of sides; and a well-balancing run, the depth and the discharge stated on x = 0, 30, whose exact
+    # solution (`solution_paths.analytical`) the archive holds beside each output as the deck's does
+    "conical_island": ("SWFlow", "conical_island.py", "--SWEs", "sw_model=1 final_time=1.0 dt_output=0.2 refinement=4",
+                       "conical_island.ymf", "relaxed_convex_limited -- split, dispatched to gn GN_SW2DCV", "h_u_t6"),
+    "wet_well_balancing": ("SWFlow", "wet_well_balancing.py", "--SWEs", "sw_model=1 final_time=1.0 dt_output=0.2 cfl=0.33",
+                           "wet_well_balancing.ymf", "relaxed_convex_limited -- split, dispatched to gn GN_SW2DCV",
+                           "h_t6"),                     # still water: the depth is what there is to compare
+    # a longer run (12 s on 40 x 40 cells) in which the wave reaches the walls: the discharge's states are exercised, not
+    # only read (the test checks the depth at the wall x = 25 has moved); and case B (which_case=1, the smaller wave),
+    # with the deck's eight point gauges on the depth (want_gauges)
+    "conical_island_long": ("SWFlow", "conical_island.py", "--SWEs",
+                            "sw_model=1 final_time=12.0 dt_output=2.4 refinement=3", "conical_island_long.ymf",
+                            "relaxed_convex_limited -- split, dispatched to gn GN_SW2DCV", "h_u_t6"),
+    "conical_island_case_b": ("SWFlow", "conical_island.py", "--SWEs",
+                              "sw_model=1 final_time=12.0 dt_output=2.4 refinement=3 which_case=1 want_gauges=True",
+                              "conical_island_case_b.ymf",
+                              "relaxed_convex_limited -- split, dispatched to gn GN_SW2DCV", "h_u_t6"),
+    # a state on a region of mesh tags (`tags: [left]`) of a stored mesh, the outflow on the other three tags: the mesh of the
+    # deck's own run, read with genMesh off, the deck's x = 0 against the tag's nodes
+    "box_inflow_stored": ("dispatch", "box_inflow.py", "--SWEs", "final_time=1.0 dt_output=0.2 he=4.0",
+                          "box_inflow_stored.ymf", "convex_limited -- split, dispatched to swe SW2DCV", "h_u_t6"),
     # `excluding`: the outflow set holds on the boundary less the part x = 0 where the state is (a box_inflow.py deck:
     # obstacle_flow's boundary without the cylinder); the rest of the boundary is SWFlow's outflow
     "box_inflow_excluding": ("dispatch", "box_inflow.py", "--SWEs", "final_time=1.0 dt_output=0.2 he=4.0",
@@ -152,13 +188,47 @@ CASES = {
 
 
 #: how far the moving field must move, where the case's is a small wave (the solitary wave's discharge)
-MOVED = {"santos_step": 0.01}
+MOVED = {"santos_step": 0.01, "santos_step_dispersive": 0.01, "conical_island_long": 0.01,
+         "conical_island_case_b": 0.01}
 
 
 #: the cases whose spec and deck agree to rounding, not bitwise, and how closely (rtol, atol): ymf folds the spec's
 #: constants and simplifies it (a bed 0.1 (0.5 + atan(x/0.075)/pi) is evaluated as 0.1 atan(13.33 x)/pi + 0.05), so its
 #: values differ from the deck's expression in the last digit or two, which the solution carries
-TOLERANCE = {"santos_step": (1e-9, 1e-13)}
+TOLERANCE = {"santos_step": (1e-9, 1e-13), "santos_step_dispersive": (1e-9, 1e-13), "conical_island": (1e-9, 1e-13),
+             "conical_island_long": (1e-9, 1e-13), "conical_island_case_b": (1e-9, 1e-13)}
+
+
+#: the cases whose wave reaches a wall (the dataset of the nodes' coordinates names the wall: the largest x)
+WALL_REACHED = {"conical_island_long": ("nodesSpatial_Domain0",), "conical_island_case_b": ("nodesSpatial_Domain0",)}
+
+#: gauge files by case. The deck's gauge is active in (0.01, T) (its `activeTime`), and so is the spec's (ymf's gauge
+#: `active_time`): the two files are compared whole, the rows before t = 0.01 are in neither
+GAUGE_FILES = {"conical_island_case_b": "island_wave_gauges.csv"}
+
+
+def _ymf_has_gauge_window():
+    """ymf with a gauge's `active_time` (ymf after 0.3.5)."""
+    import ymf.schema
+    with open(ymf.schema.__file__, encoding="utf-8") as f:
+        return "active_time" in f.read()
+
+
+def _same_gauge_rows(theirs, ours, rtol=1e-9, atol=1e-13):
+    """The gauge file of the spec equals the deck's (to the tolerance the case's arrays do), whole: the same header (the
+    gauges' positions), the same steps and times, the depths at the same points."""
+    their_lines, our_lines = theirs.read_text().splitlines(), ours.read_text().splitlines()
+    assert len(their_lines) > 100
+    assert their_lines[0] == our_lines[0]
+    assert len(their_lines) == len(our_lines)
+    ours_rows = numpy.array([[float(v) for v in line.split(",")] for line in our_lines[1:]])
+    expected = numpy.array([[float(v) for v in line.split(",")] for line in their_lines[1:]])
+    assert ours_rows[0, 0] >= 0.01                                  # the window opened at t = 0.01: no earlier row
+    assert numpy.allclose(ours_rows, expected, rtol=rtol, atol=atol)
+
+
+#: the prefix of the mesh files a deck's own run writes, for the cases that read it (`*_stored`)
+STORED_PREFIX = {"box_inflow_stored": "box_inflow"}
 
 
 def _params():
@@ -169,6 +239,8 @@ def _params():
 def test_the_spec_runs_the_deck_bitwise(tmp_path, case, ranks):
     if ranks > 1 and MPIEXEC is None:
         pytest.skip("mpiexec not available")
+    if case in GAUGE_FILES and not _ymf_has_gauge_window():
+        pytest.skip("this ymf has no gauge active_time (ymf after 0.3.5)")
     folder, script, flag, options, spec_file, banner, moving = CASES[case]
     deck, spec = tmp_path / "deck", tmp_path / "spec"
     deck.mkdir()
@@ -201,7 +273,7 @@ def test_the_spec_runs_the_deck_bitwise(tmp_path, case, ranks):
         for name in os.listdir(HERE):
             if name.endswith(".ymf"):
                 shutil.copy(os.path.join(HERE, name), str(spec / name))
-        text = (spec / spec_file).read_text().replace("MESH_PREFIX", str(deck / "dam3bumps"))
+        text = (spec / spec_file).read_text().replace("MESH_PREFIX", str(deck / STORED_PREFIX.get(case, "dam3bumps")))
         (spec / spec_file).write_text(text)
         spec_path = str(spec / spec_file)
     ran = _run([sys.executable, "-m", "proteus.cli", "run", spec_path, "--outdir", str(spec)],
@@ -223,6 +295,13 @@ def test_the_spec_runs_the_deck_bitwise(tmp_path, case, ranks):
             theirs, ours = (deck / gauge_file).read_text(), (spec / gauge_file).read_text()
             assert theirs.count("\n") > 3, gauge_file
             assert ours == theirs, gauge_file
+    if case in WALL_REACHED:
+        # the wave reached the wall: the depth on its nodes is not what it was at t = 0 (so the states there were applied)
+        wall = found[WALL_REACHED[case][0]][:, 0] == found[WALL_REACHED[case][0]][:, 0].max()
+        first, last = found["h_t0"][wall], found["h_t6"][wall]
+        assert float(numpy.abs(last - first).max()) > 1e-3
+    if case in GAUGE_FILES:
+        _same_gauge_rows(deck / GAUGE_FILES[case], spec / GAUGE_FILES[case])
     if case in TOLERANCE:
         rtol, atol = TOLERANCE[case]
         # (the solver state is a pickled record of the same floats: bytes, which a tolerance cannot compare)
@@ -305,8 +384,13 @@ def test_a_relaxation_auxiliary_starts_from_the_depth_it_is_an_expression_of():
     assert _AuxiliaryInitial("h^2", "h", Depth(), 2).uOfXT((0.5, 0.0), 0.0) == 4.0
     assert _AuxiliaryInitial("0", "h", Depth(), 2).uOfXT((0.5, 0.0), 0.0) == 0.0
     assert _AuxiliaryInitial("h x", "h", Depth(), 2).uOfXT((0.5, 0.0), 0.0) == 1.0
-    with pytest.raises(RealizeError, match="reads u"):
+    with pytest.raises(RealizeError, match="unknown name 'u'"):
         _AuxiliaryInitial("u^2", "h", Depth(), 2)
+    # the model's coefficients are names too, as ymf resolves them (here a number and a function of x)
+    import sympy
+    x = sympy.Symbol("x", real=True)
+    coefficients = {"c": sympy.Float(2.0), "H": 1 + x}
+    assert _AuxiliaryInitial("c h H", "h", Depth(), 2, coefficients).uOfXT((0.5, 0.0), 0.0) == 2.0 * 2.0 * 1.5
 
 
 def test_cells_per_axis_reach_the_solver_that_takes_them_and_are_refused_by_the_one_that_does_not():
@@ -397,6 +481,16 @@ def test_gauges_are_built_for_the_model_that_solves_their_fields_and_refused_oth
     (gauge,) = built["flow"]
     assert gauge.fileName == "p.csv" and sorted(gauge.fields) == ["u", "v"]
     assert list(gauge.points) == [(1.0, 2.0, 0.0)]            # padded to three coordinates
+    # ymf's `active_time` is the deck's activeTime (a line and a line integral too); none is the whole run
+    assert gauge.activeTime is None
+    (windowed,) = gauge_objects(doc(dict(point, active_time=[0.01, 12])), owners)["flow"]
+    assert windowed.activeTime == (0.01, 12.0)
+    line = {"name": "l", "kind": "line", "fields": ["φ"], "lines": [[[0.0, 0.0], [1.0, 0.0]]], "active_time": [1, 2]}
+    (lined,) = gauge_objects(doc(line), owners)["clsvof"]
+    assert lined.activeTime == (1.0, 2.0)
+    for bad in ([1.0], [2.0, 1.0], [1.0, 1.0], [0, 1, 2]):
+        with pytest.raises(RealizeError, match=r"gauge p: active_time is a window \[t0, t1\] with t0 < t1"):
+            gauge_objects(doc(dict(point, active_time=bad)), owners)
     with pytest.raises(RealizeError, match="boundary_integral kind is not run through dispatch"):
         gauge_objects(doc({"name": "f", "kind": "boundary_integral", "tags": ["a"], "quantities": ["force"]}), owners)
     with pytest.raises(RealizeError, match="no sub-problem solves T"):
@@ -563,3 +657,200 @@ def test_a_level_sets_boundary_value_from_a_traces_is_dispatched_and_refused_by_
         [{"of": "φ", "via": "rdls", "at": "previous_step"}]            # on ncls, none on rdls itself
     with pytest.raises(RealizeError, match="trace.*another sub-problem's trace"):
         tank_sides(split)
+
+
+def _stored_box_split(tmp_path, mutate=None):
+    """ymf's split of box_inflow_stored.ymf (MESH_PREFIX a prefix beside it, the realizer reads only the .node/.ele
+    names when it builds, not when it reads the boundary)."""
+    from ymf.closure import load, plain
+    from ymf.symbolic.split import split_problem
+    for name in os.listdir(HERE):
+        if name.endswith(".ymf"):
+            shutil.copy(os.path.join(HERE, name), str(tmp_path / name))
+    spec = tmp_path / "box_inflow_stored.ymf"
+    spec.write_text(spec.read_text().replace("MESH_PREFIX", str(tmp_path / "box_inflow")))
+    doc, _, _ = load(str(spec))
+    doc = plain(doc)
+    if mutate:
+        mutate(doc)
+    return split_problem(doc, "convex_limited")
+
+
+def test_a_state_on_a_region_of_mesh_tags_holds_on_the_nodes_of_those_tags(tmp_path):
+    """`tags: [left]` is flag 4 of the stored mesh (boundary_tags): the inflow state holds on the nodes SWFlow calls
+    with flag 4 and on none of the others, wherever they are; the outflow on the other three tags is reflectingBCs off."""
+    from proteus.DispatchRun import shallow_water_boundary
+    boundary = shallow_water_boundary(_stored_box_split(tmp_path))
+    assert (boundary["name"], boundary["reflectingBCs"]) == ("outflow", False)
+    assert _imposed(boundary, (0.0, 5.0), flag=4) == {"water_height": 1.0, "x_mom": 1.5, "y_mom": 0.0}
+    assert _imposed(boundary, (0.0, 0.0), flag=1) == {}              # a corner of the bottom tag, x = 0 as it is
+    assert _imposed(boundary, (40.0, 5.0), flag=2) == {} and _imposed(boundary, (20.0, 10.0), flag=3) == {}
+    assert _imposed(boundary, (0.0, 5.0), flag=None) == {}
+
+
+def test_the_treatment_and_the_stated_tags_must_cover_every_tag_of_the_mesh(tmp_path):
+    from proteus.DispatchRun import RealizeError, shallow_water_boundary
+
+    def uncovered(doc):                       # the outflow region loses `top`: no condition says what holds there
+        for region in doc["model"]["strong_form"]["boundary_regions"]:
+            if region["name"] == "rest":
+                region["tags"] = ["bottom", "right"]
+    with pytest.raises(RealizeError, match="every boundary tag of the mesh"):
+        shallow_water_boundary(_stored_box_split(tmp_path, uncovered))
+
+
+# the discretization's quadrature degree and a weakly imposed state (ymf 0.3.4): read, or refused by name
+
+def _entry_of(doc, name):
+    return next(d for d in doc["solution_paths"]["discretizations"] if d["name"] == name)
+
+
+def _realized(name, entry, tmp_path, realization, mutate=None):
+    """dispatch + realize of one discretization of a spec (a plain, composed document, ``mutate`` applied first)."""
+    from ymf.closure import load, plain
+    from ymf.symbolic.split import split_problem
+    from proteus import DispatchRun
+    from proteus.Dispatch import dispatch
+    doc, _, _ = load(os.path.join(HERE, name))
+    doc = plain(doc)
+    if mutate:
+        mutate(doc)
+    found, split = dispatch(doc, entry), split_problem(doc, entry)
+    with DispatchRun.petsc_options_restored():
+        return found, DispatchRun.realize(doc, found, split, realization, "quadrature", str(tmp_path), 1)
+
+
+def _quadrature(degree):
+    def mutate(doc):
+        for entry in doc["solution_paths"]["discretizations"]:
+            entry["quadrature"] = {"degree": degree}
+    return mutate
+
+
+def test_a_stated_quadrature_degree_is_the_shallow_water_rule(tmp_path):
+    found, plain_run = _realized("circular_dam.ymf", "convex_limited", tmp_path, {"cells": 9})
+    assert found.models[0].numerics["quadrature_order"] == 3
+    (n,) = plain_run.nList
+    assert (n.elementQuadrature.order, n.elementBoundaryQuadrature.order) == (3, 3)
+    found, run = _realized("circular_dam.ymf", "convex_limited", tmp_path, {"cells": 9}, _quadrature(5))
+    assert found.models[0].numerics["quadrature_order"] == 5 and found.models[0].sources["quadrature_order"] == "spec"
+    (n,) = run.nList
+    assert (n.elementQuadrature.order, n.elementBoundaryQuadrature.order) == (5, 5)
+
+
+def test_a_stated_quadrature_degree_is_every_two_phase_models_rule(tmp_path):
+    found, run = _realized("dambreak_short.ymf", "level_set_five", tmp_path, {"h": 0.2576}, _quadrature(4))
+    assert {m.numerics["quadrature_order"] for m in found.models} == {4}
+    assert len(run.nList) == 5
+    assert {(n.elementQuadrature.order, n.elementBoundaryQuadrature.order) for n in run.nList} == {(4, 4)}
+    found, run = _realized("dambreak_short.ymf", "level_set_five", tmp_path, {"h": 0.2576})
+    assert {n.elementQuadrature.order for n in run.nList} == {3}
+
+
+def test_a_quadrature_degree_that_is_not_a_positive_integer_is_refused():
+    from ymf.closure import load, plain
+    from proteus.Dispatch import DispatchError, dispatch
+    doc, _, _ = load(os.path.join(HERE, "circular_dam.ymf"))
+    doc = plain(doc)
+    for bad in (0, -1, 2.5):
+        _entry_of(doc, "convex_limited")["quadrature"] = {"degree": bad}
+        with pytest.raises(DispatchError, match="degree: a positive integer"):
+            dispatch(doc, "convex_limited")
+
+
+def _flow_velocity_conditions(split, kind=None):
+    return [c for sub in split["subproblems"] for c in sub["boundary_conditions"]
+            if sub["name"] == "flow" and c["variable"] == "v" and c["type"] == "dirichlet" and
+            (kind is None or c.get("kind") == kind)]
+
+
+def test_a_weak_velocity_conditions_penalty_is_the_apps_nitsche_constant():
+    """RANS2P/RANS3PF impose velocity data by a Nitsche penalty eb_penalty_constant / h: a weak velocity condition's
+    `penalty` is that constant (what the weak spec states in place of the proteus: hint), and what disagrees is refused."""
+    from ymf.closure import load, plain
+    from ymf.symbolic.split import split_problem
+    from proteus.Dispatch import dispatch
+    from proteus.DispatchRun import RealizeError, weak_penalties
+
+    def parts(name):
+        doc, _, _ = load(os.path.join(HERE, name))
+        doc = plain(doc)
+        return dispatch(doc, "level_set_five"), split_problem(doc, "level_set_five")
+    # stated on the condition, no hint: the default (100) is not what the condition says
+    found, split = parts("dambreak_short_weak.ymf")
+    assert found.models[0].coefficients["eb_penalty_constant"] == 100.0
+    assert [c["penalty"] for c in _flow_velocity_conditions(split, "weak")] == [1.0e6]
+    assert weak_penalties(split, found) == {"flow": 1.0e6}
+    # the hint of dambreak.ymf (1e6) and a condition that states the same number agree; another does not
+    found, split = parts("dambreak_short.ymf")
+    assert found.models[0].sources["eb_penalty_constant"] == "hint"
+    (velocity,) = _flow_velocity_conditions(split)
+    assert weak_penalties(split, found) == {}                               # strong: nothing states a penalty
+    velocity.update(kind="weak")
+    assert weak_penalties(split, found) == {}                               # weak without a penalty: the app's own
+    velocity.update(penalty=1.0e6)
+    assert weak_penalties(split, found) == {"flow": 1.0e6}
+    velocity.update(penalty=10.0)
+    with pytest.raises(RealizeError, match=r"flow: the condition on v .* states penalty 10, and the proteus: hint of "
+                                           r"flow sets eb_penalty_constant 1e\+06"):
+        weak_penalties(split, found)
+    # two weak velocity conditions with different penalties, a penalty that is not positive, and a form the app lacks
+    velocity.update(penalty=1.0e6)
+    second = dict(velocity, penalty=2.0e6, region="elsewhere")
+    split["subproblems"][0]["boundary_conditions"].append(second)
+    with pytest.raises(RealizeError, match=r"states penalty 2e\+06, and another weak velocity condition of flow states "
+                                           r"1e\+06"):
+        weak_penalties(split, found)
+    second.update(penalty=1.0e6, form="nonsymmetric")
+    with pytest.raises(RealizeError, match="in the nonsymmetric form: .*imposes its velocity data in the symmetric"):
+        weak_penalties(split, found)
+    second.update(form="symmetric", penalty=-1.0)
+    with pytest.raises(RealizeError, match="states penalty -1: a positive constant"):
+        weak_penalties(split, found)
+    # weak on what the setters own (the level set's inflow, the velocity's natural condition) is refused by name
+    for variable, kind in (("χ", "dirichlet"), ("v", "neumann")):
+        found, split = parts("dambreak_short.ymf")
+        owned = next(c for sub in split["subproblems"] for c in sub["boundary_conditions"]
+                     if c["variable"] == variable and c["type"] == kind)
+        owned.update(kind="weak")
+        with pytest.raises(RealizeError, match=r"the condition on %s \(%s on .*\) is imposed weakly" % (variable, kind)):
+            weak_penalties(split, found)
+
+
+def test_the_weak_penalty_is_the_one_the_run_uses(tmp_path):
+    """The deck's eb_penalty_constant 1e6 (the case damBreakLevelSet_weak_penalty) against 1e3 on the same condition:
+    the answer moves (the penalty reaches the kernel), and the archive says where the constant came from."""
+    runs = {}
+    for penalty in ("1.0e6", "1.0e3"):
+        folder = tmp_path / penalty
+        folder.mkdir()
+        for name in os.listdir(HERE):
+            if name.endswith(".ymf"):
+                shutil.copy(os.path.join(HERE, name), str(folder / name))
+        text = (folder / "dambreak_short_weak.ymf").read_text()
+        (folder / "dambreak_short_weak.ymf").write_text(text.replace("penalty: 1.0e6", "penalty: " + penalty))
+        ran = _run([sys.executable, "-m", "proteus.cli", "run", str(folder / "dambreak_short_weak.ymf"),
+                    "--outdir", str(folder)], folder, 1)
+        assert ran.returncode == 0, ran.stdout[-3000:] + ran.stderr[-3000:]
+        (archive,) = [f for f in os.listdir(str(folder)) if f.endswith(".h5")]
+        runs[penalty] = _arrays(folder / archive, archive[:-3])["velocity_t4"]
+        (record,) = [f for f in os.listdir(str(folder)) if f.endswith(".archive.ymf")]
+        assert "eb_penalty_constant: weak velocity condition" in (folder / record).read_text()
+    assert float(numpy.abs(runs["1.0e6"] - runs["1.0e3"]).max()) > 1e-3          # measured 9.9e-3 of a max 0.74
+
+
+def test_a_weakly_imposed_state_is_refused_by_name_where_the_app_imposes_it_strongly():
+    from ymf.closure import load, plain
+    from ymf.symbolic.split import split_problem
+    from proteus.Dispatch import dispatch
+    from proteus.DispatchRun import RealizeError, precheck
+    # two-phase: the tank's setters decide how a face is imposed (ymf's split gives each condition its `kind`)
+    doc, _, _ = load(os.path.join(HERE, "dambreak_short.ymf"))
+    doc = plain(doc)
+    found, split = dispatch(doc, "level_set_five"), split_problem(doc, "level_set_five")
+    precheck(doc, found, split, 1)
+    pressure = next(c for sub in split["subproblems"] for c in sub["boundary_conditions"] if c["variable"] == "p")
+    pressure.update(kind="weak", penalty=10.0)
+    with pytest.raises(RealizeError, match=r"flow: the condition on p \(dirichlet on .*\) is imposed weakly .*penalty 10"):
+        precheck(doc, found, split, 1)
+    # shallow water: states are imposed at the boundary nodes (test_what_the_realizer_cannot_impose_on_a_shallow_water_boundary_is_refused: "SWFlow imposes a state strongly")

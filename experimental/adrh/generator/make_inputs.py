@@ -45,7 +45,7 @@ def redimension(doc, dim, depth=0.6):
     return doc
 
 
-SPECS = (("dambreak_formulation.ymf", "", (2,)), ("dambreak_porous.ymf", "Porous", (2, 3)))
+SPECS = (("dambreak_formulation.ymf", "", (2, 3)), ("dambreak_porous.ymf", "Porous", (2, 3)))
 
 
 def constructed(doc, equation, lagged=None):
@@ -72,6 +72,119 @@ CONSTRUCTED = {"transport": "∂φ/∂t + ∇·(κ v φ) = 0"}
 SLOTS = {"reacdiff": "∂φ/∂t + ∇·(v φ) − ∇·(κ ∇φ) + κ φ = 0"}
 
 
+def shock_unlagged(doc, subproblem):
+    """The spec's sub-problem with the shock-capturing viscosity not lagged (`shock_capturing: {lagged: false}`): proteus evaluates it
+    at the current iterate until each model's lag switches on (the first calls of a run), so a run's every call has a functor."""
+    doc = copy.deepcopy(doc)
+    entry = next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)
+    sub = next(s for s in entry["subproblems"] if s["name"] == subproblem)
+    stab = dict(sub.get("stabilization") or entry.get("stabilization"))
+    stab["shock_capturing"] = dict(stab["shock_capturing"], lagged=False)
+    sub["stabilization"] = stab
+    return doc
+
+
+def subgrid_lagged(doc, subproblem):
+    """The spec's sub-problem with `stabilization: {lagged: true}`: the scalar SUPG word, cekees's meaning (2026-12-06): the advective
+    velocity in tau is the previous time level's, a per-point input of the driver (the kernel's `aLast`); the residual's own velocity
+    is the current one. proteus's VOF and NCLS kernels have no such lag (the decks that lag it do so in a driver, engine_run.py); RDLS's
+    kernel has it as `lag_subgridError` = 1."""
+    doc = copy.deepcopy(doc)
+    entry = next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)
+    sub = next(s for s in entry["subproblems"] if s["name"] == subproblem)
+    stab = dict(sub.get("stabilization") or entry.get("stabilization"))
+    stab["lagged"] = True
+    sub["stabilization"] = stab
+    return doc
+
+
+#: proteus's RDLS adds a background diffusion factor * h_e to the viscosity where |phi| > 2 eps (RDLS.h: eps = epsFact h_phi,
+#: backgroundDiffusionFactor 0.01 in the deck); the spec's redistancing says neither (an ask of C42: a word for it). The engine takes it
+#: as a stated diffusion term of the sub-problem, the way the flow variants state what the spec does not: a coefficient
+#: factor h_e [|phi_s| > 2 eps] with the element diameter h_e the second size of the sub-problem (the first, `h`, is h_phi, the node
+#: diameters interpolated to the point: what the spec's sign width 0.75 h is written in).
+RDLS_BACKGROUND_FACTOR = 0.01
+
+
+def without_flow(doc):
+    """The same spec with the flow sub-problem left out of the discretization: the split classifies every sub-problem (the flow's
+    sympy takes a minute), and the scalar ones do not read it (it is only the `via` of their velocity)."""
+    doc = copy.deepcopy(doc)
+    entry = next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)
+    entry["subproblems"] = [s for s in entry["subproblems"] if s["name"] != "flow"]
+    return doc
+
+
+def exact_cut_cells(doc):
+    """RDLS's sign with proteus's `useExact` (RDLS.h: the Heaviside H of equivalent polynomials, exact on the cut elements, the sharp
+    +-1 on the others), as ymf states it (the C19 row E word): `regularize: {sign: {by: exact_cut_cells}}` on the redistancing. The
+    sign of the read level set `phi_s` becomes the per-point field `H_phi_s` (`sign = 2 H - 1`, a function of the element's nodal level
+    set: the driver computes it, module `rdls_sign`); the width is kept (the background diffusion's band is written in it)."""
+    doc = copy.deepcopy(doc)
+    entry = next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)
+    sub = next(s for s in entry["subproblems"] if s["name"] == "rdls")
+    rule = dict(sub["regularize"]["sign"], by="exact_cut_cells")
+    sub["regularize"] = dict(sub["regularize"], sign=rule)
+    return doc
+
+
+def driver_porosity(doc, subproblems=("vof",)):
+    """The porous spec with the porosity `theta` read `via: driver` (the C19 row E word): proteus's `q_porosity`, an array the flow model fills
+    (and `ebqe_porosity_ext` on the faces), in place of the formula of x the porous spec writes. VOF: m = theta chi_h, f = theta v
+    chi_h; MCorr: r = theta (H_eps(phi + u) - H_vof), the diffusion unscaled."""
+    doc = copy.deepcopy(doc)
+    entry = next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)
+    for sub in entry["subproblems"]:
+        if sub["name"] in subproblems:
+            sub.setdefault("lags", {})["\u03b8"] = {"via": "driver", "at": "current_step"}
+    return doc
+
+
+def exact_iterate(spec, kernel, porous):
+    """kernel_input of the mcorr sub-problem with proteus's `useExact` (MCorr.h: the Heaviside of the ITERATE phi + u is the cut-cell
+    Heaviside H of equivalent polynomials of the element's nodal phi + u, exact on the cut elements, the sharp 0 / 1 on the others;
+    the Jacobian's reaction coefficient is its analytic route, `dr = D / max(|grad(phi + u)|, 1e-12)` with D the surface Dirac of the same
+    fit: proteus's `exactJacobian` 'auto' when the quadrature is exact to degree nP + 2 = 4, which the deck's useExact rule (order 6) is).
+
+    ymf states the first as `regularize: {heaviside: {by: exact_cut_cells}}`; its split refuses it today on an unknown argument ("whose
+    argument must be a field the sub-problem reads"), and the word with a nodal derivative is the design note's open question 2
+    (C19_MCORR_USEEXACT_DESIGN_NOTE_2026-12-08.md), so the generator input states the consequence the way `rdls_proteus` states the
+    background diffusion: the reaction r = theta (Hx - chi_h) and its derivative dr = theta Dx with Hx and Dx per-point fields the driver
+    reads (via: driver; module `mcorr_exact`, proteus's equivalent_polynomials on phi + u), the level set phi left out of the reads (the
+    functor does not read it: it enters through Hx and Dx), everything else (the diffusion 10 h, the unknown) as the spec states it."""
+    spec = copy.deepcopy(spec)
+    eq = spec["adr"]["equations"][0]
+    unknown = eq["component"]
+    theta = "*\u03b8" if porous else ""
+    eq["reaction"]["r"] = "(Hx - \u03c7h)" + theta
+    eq["reaction"]["dr"] = {unknown: "Dx" + theta}
+    reads = {k: v for k, v in spec["reads"].items() if k != "\u03c6"}
+    for name in ("Hx", "Dx"):
+        reads[name] = {"at": "current_step", "via": "driver", "components": [name]}
+    spec["reads"] = reads
+    spec["regularized"] = {"heaviside": {"by": "exact_cut_cells", "of": "\u03c6 + " + unknown, "derivative": "surface_dirac"}}
+    spec["kernel"] = kernel
+    return spec
+
+
+def rdls_proteus(spec, factor=RDLS_BACKGROUND_FACTOR, kernel="RdlsProteus"):
+    """kernel_input of the rdls sub-problem with proteus's background diffusion stated: a diffusion term a = factor h_e
+    [|phi_s| > 2 eps] (isotropic, independent of u), a second mesh symbol h_e, and no other change."""
+    spec = copy.deepcopy(spec)
+    width = spec["regularized"]["sign"]["width"]                       # "0.75*h": eps = epsFact h
+    eps_fact = float(width.split("*")[0])
+    sign = spec["reads"]["φs"]["components"][0]
+    code = ("%r*h_e*numpy.select([numpy.less(%r*h, numpy.absolute(%s)),True], [1,0], default=numpy.nan)"
+            % (factor, 2.0 * eps_fact, sign))
+    entry = spec["adr"]["equations"][0]
+    entry["diffusion"] = {entry["component"]: {"rowptr": list(range(spec["dim"] + 1)), "colind": list(range(spec["dim"])),
+                                               "a": [code] * spec["dim"], "da": {}, "depends_on": {}}}
+    # h is the sign's width in the band below (exact_cut_cells leaves none in the expressions kernel_input searched)
+    spec["mesh_symbols"] = (["h"] if "h" not in spec["mesh_symbols"] else []) + list(spec["mesh_symbols"]) + ["h_e"]
+    spec["kernel"] = kernel
+    return spec
+
+
 def without_shock_capturing(doc, subproblem):
     """The spec's sub-problem with `shock_capturing: none` (nu = 0), so that the Jacobian of a nonlinear Hamiltonian can be checked
     against finite differences of the residual: the viscosity is not differentiated by the template (it is lagged, or proteus's)."""
@@ -82,6 +195,75 @@ def without_shock_capturing(doc, subproblem):
     stab["shock_capturing"] = "none"
     sub["stabilization"] = stab
     return doc
+
+
+#: the two inertia forms as weak forms of the model (ymf's tests/fixtures/proteus_dispatch_0_2/two_phase_level_set.ymf): a
+#: discretization names one by `from_weak_form` and ymf's validation wants the label to exist
+WEAK_FORMS = [
+    {"label": "conservative_inertia", "provenance": "human_specified",
+     "derivation": "momentum as written; viscous and pressure terms integrated by parts",
+     "solution_spaces": {"trial": "H1(Ω)^d × L2(Ω) × H1(Ω)", "test": "H1(Ω)^d × L2(Ω) × H1(Ω)"},
+     "bilinear": "free text until weak forms are parsed", "linear": "free text"},
+    {"label": "nonconservative_inertia", "provenance": "human_specified",
+     "derivation": "ρ(∂v/∂t + v·∇v) in place of ∂(ρv)/∂t + ∇·(ρ v⊗v), using ∇·v = 0 and the interface equation",
+     "solution_spaces": {"trial": "H1(Ω)^d × L2(Ω) × H1(Ω)", "test": "H1(Ω)^d × L2(Ω) × H1(Ω)"},
+     "bilinear": "free text until weak forms are parsed", "linear": "free text"}]
+
+
+def flow_variant(doc, inertia=None, proteus_viscosity=False, subgrid_lagged=None, shock_lagged=None, weak_form=None, penalty=None):
+    """The dam break's flow sub-problem as written (conservative inertia, mu = rho_w nu_w (1-chi) + rho_a nu_a chi), or with what
+    proteus's RANS2P does and the spec as written does not state: the inertia form by `from_weak_form`, the viscosity mixing
+    mu = rho nu with nu = nu_w (1-chi) + nu_a chi (proteus mixes the kinematic viscosity and multiplies by the mixed density), and
+    the lags (proteus aliases the subgrid velocity and the shock-capturing viscosity to the current iterate until each switches to
+    lagging, independently: the four combinations are four variants). `weak_form` and `penalty` restate the weak Dirichlet conditions'
+    `form` (symmetric | nonsymmetric | incomplete) and `penalty`, which the generated faces read."""
+    doc = copy.deepcopy(doc)
+    if weak_form or penalty:
+        for conditions in doc["model"]["strong_form"]["condition_sets"].values():
+            for bc in conditions:
+                if bc.get("imposed") == "weak":
+                    if weak_form:
+                        bc["form"] = weak_form
+                    if penalty:
+                        bc["penalty"] = penalty
+    if inertia:
+        doc["model"]["weak_forms"] = copy.deepcopy(WEAK_FORMS)
+        next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)["from_weak_form"] = inertia
+    if proteus_viscosity:
+        doc["model"]["strong_form"]["coefficients"]["μ"]["formula"] = "ρ (νw (1 − χ) + νa χ)"
+    if subgrid_lagged is not None:
+        entry = next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)
+        sub = next(s for s in entry["subproblems"] if s["name"] == "flow")
+        sub["stabilization"] = dict(sub["stabilization"], lagged=subgrid_lagged)
+    if shock_lagged is not None:
+        entry = next(e for e in doc["solution_paths"]["discretizations"] if e["name"] == DISCRETIZATION)
+        sub = next(s for s in entry["subproblems"] if s["name"] == "flow")
+        stab = dict(sub["stabilization"])
+        stab["shock_capturing"] = dict(stab["shock_capturing"], lagged=shock_lagged)
+        sub["stabilization"] = stab
+    return doc
+
+
+#: name -> (kernel, flow_variant arguments)
+FLOWS = {"flow_nc": ("FlowNC", dict(inertia="nonconservative_inertia")),
+         "flow_proteus": ("FlowProteus", dict(inertia="nonconservative_inertia", proteus_viscosity=True)),
+         "flow_unlagged": ("FlowUnlagged", dict(inertia="nonconservative_inertia", proteus_viscosity=True, subgrid_lagged=False)),
+         "flow_alias": ("FlowAlias", dict(inertia="nonconservative_inertia", proteus_viscosity=True, subgrid_lagged=False, shock_lagged=False)),
+         "flow_sc_alias": ("FlowScAlias", dict(inertia="nonconservative_inertia", proteus_viscosity=True, shock_lagged=False)),
+         # the weak Dirichlet words the generated faces read: the adjoint sign (nonsymmetric -1, incomplete 0) and a stated penalty
+         "flow_nonsym": ("FlowNonsym", dict(inertia="nonconservative_inertia", proteus_viscosity=True, weak_form="nonsymmetric")),
+         "flow_incomplete": ("FlowIncomplete", dict(inertia="nonconservative_inertia", proteus_viscosity=True, weak_form="incomplete", penalty=10.0))}
+
+
+def write_flows(base, dims=(2,)):
+    for dim in dims:
+        for name, (kernel, kw) in FLOWS.items():
+            if dim == 3 and name in ("flow_nonsym", "flow_incomplete"):
+                continue                       # the boundary words are dimension-free: checked in 2D
+            doc = redimension(flow_variant(base, **kw), dim)
+            split = split_problem(doc, DISCRETIZATION)
+            sub = next(s for s in split["subproblems"] if s["name"] == "flow")
+            write("%s_%dd" % (name, dim), kernel_input(split, sub, kernel, inertia=kw.get("inertia")))
 
 
 def main(fixtures, only=None):
@@ -95,16 +277,73 @@ def main(fixtures, only=None):
         split = split_problem(constructed(base, equation), DISCRETIZATION)
         sub = next(s for s in split["subproblems"] if s["name"] == "ncls")
         write("%s_2d" % name, kernel_input(split, sub, name.title()))
+    for name in ("vof", "ncls"):
+        for dim in (2, 3):                     # row E: the 3D run's start-up calls (the shock-capturing viscosity not lagged yet)
+            split = split_problem(shock_unlagged(redimension(base, dim), name), DISCRETIZATION)
+            assert split["dim"] == dim
+            write("%s_unlagged_%dd" % (name, dim), kernel_input(split, next(s for s in split["subproblems"] if s["name"] == name), name.title() + "Unlagged"))
+    # the scalar SUPG lag: tau from the previous time level's advective velocity, with the shock-capturing lag as stated and not lagged
+    for name in ("vof", "ncls"):
+        for suffix, make in (("_sglag", lambda d, n: d), ("_unlagged_sglag", shock_unlagged)):
+            split = split_problem(subgrid_lagged(make(base, name), name), DISCRETIZATION)
+            write("%s%s_2d" % (name, suffix), kernel_input(split, next(s for s in split["subproblems"] if s["name"] == name),
+                                                           name.title() + suffix.title().replace("_", "")))
+    split = split_problem(subgrid_lagged(base, "rdls"), DISCRETIZATION)
+    write("rdls_proteus_sglag_2d", rdls_proteus(kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "rdls"), "RDLS"),
+                                                kernel="RdlsProteusSglag"))
+    # RDLS with useExact: ymf's `exact_cut_cells` sign (a per-point input H_phi_s, exact on the cut elements)
+    for suffix, make in (("", lambda d: d), ("_sglag", lambda d: subgrid_lagged(d, "rdls"))):
+        split = split_problem(without_flow(make(exact_cut_cells(base))), DISCRETIZATION)
+        write("rdls_proteus_exact%s_2d" % suffix,
+              rdls_proteus(kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "rdls"), "RDLS"),
+                           kernel="RdlsProteusExact" + suffix.title().replace("_", "")))
+    # the porosity a per-point input of the driver (ymf's `via: driver`): MCorr's reaction, and VOF's mass and flux, with the lags as stated
+    porous = driver_porosity(load_ymf(os.path.join(fixtures, SPECS[1][0])), ("vof", "mcorr"))
+    split = split_problem(without_flow(porous), DISCRETIZATION)
+    write("mcorr_theta_2d", kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "mcorr"), "MCorrTheta"))
+    for suffix, make in (("", lambda d, n: d), ("_unlagged", shock_unlagged), ("_sglag", subgrid_lagged),
+                         ("_unlagged_sglag", lambda d, n: subgrid_lagged(shock_unlagged(d, n), n))):
+        split = split_problem(without_flow(make(porous, "vof")), DISCRETIZATION)
+        write("vof_theta%s_2d" % suffix, kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "vof"),
+                                                       "VofTheta" + suffix.title().replace("_", "")))
+    # row E (wave 12-11): MCorr with useExact, without and with the porosity, 2D and 3D (the per-point inputs Hx, Dx: module `mcorr_exact`);
+    # and the 3D porosity inputs: the porosity a per-point input of the driver in VOF (the lags as stated) and MCorr
+    porous3 = driver_porosity(load_ymf(os.path.join(fixtures, SPECS[1][0])), ("vof", "mcorr"))
+    for dim in (2, 3):
+        for porous_flag, source, tag in ((False, base, ""), (True, porous3, "Theta")):
+            split = split_problem(without_flow(redimension(source, dim)), DISCRETIZATION)
+            sub = next(s for s in split["subproblems"] if s["name"] == "mcorr")
+            name = "mcorr_theta_exact" if porous_flag else "mcorr_exact"
+            write("%s_%dd" % (name, dim), exact_iterate(kernel_input(split, sub, "MCorr" + tag + "Exact"), "MCorr" + tag + "Exact", porous_flag))
+    split = split_problem(without_flow(redimension(porous3, 3)), DISCRETIZATION)
+    write("mcorr_theta_3d", kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "mcorr"), "MCorrTheta"))
+    for suffix, make in (("", lambda d, n: d), ("_unlagged", shock_unlagged)):       # the 3D deck's calls: shock capturing lagged / not yet
+        split = split_problem(without_flow(redimension(make(porous3, "vof"), 3)), DISCRETIZATION)
+        write("vof_theta%s_3d" % suffix, kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "vof"),
+                                                       "VofTheta" + suffix.title().replace("_", "")))
+    # row E: the same four RDLS variants in 3D (rdls_sign has 3D; the spec's redistancing is dimension-free)
+    for suffix, make in (("", lambda d: d), ("_sglag", lambda d: subgrid_lagged(d, "rdls")),
+                         ("_exact", exact_cut_cells), ("_exact_sglag", lambda d: subgrid_lagged(exact_cut_cells(d), "rdls"))):
+        split = split_problem(without_flow(redimension(make(base), 3)), DISCRETIZATION)
+        assert split["dim"] == 3
+        write("rdls_proteus%s_3d" % suffix,
+              rdls_proteus(kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "rdls"), "RDLS"),
+                           kernel="RdlsProteus" + suffix.title().replace("_", "")))
     split = split_problem(without_shock_capturing(base, "rdls"), DISCRETIZATION)
     write("rdls_nosc_2d", kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "rdls"), "RdlsNosc"))
+    split = split_problem(base, DISCRETIZATION)
+    write("rdls_proteus_2d", rdls_proteus(kernel_input(split, next(s for s in split["subproblems"] if s["name"] == "rdls"), "RDLS")))
     if only == "variants":
         return
+    write_flows(base, (2, 3))
     for name, prefix, dims in SPECS:
         doc = load_ymf(os.path.join(fixtures, name))
         for dim in dims:
             split = split_problem(redimension(doc, dim), DISCRETIZATION)
             assert split["dim"] == dim
             for sub in split["subproblems"]:
+                if sub["name"] == "flow" and dim == 3 and not prefix:
+                    continue                   # the 3D flow variants are write_flows'; the as-written flow is checked in 2D
                 spec = kernel_input(split, sub, prefix + sub["name"].upper())
                 if spec is not None and not (prefix and len(spec["adr"]["equations"]) > 1):   # the vector problem is kept once, unprefixed
                     write("%s%s_%dd" % (prefix.lower() + "_" if prefix else "", sub["name"], dim), spec)

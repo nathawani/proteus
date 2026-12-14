@@ -4135,9 +4135,9 @@ class ParametricFiniteElementSpace(object):
     #section 2: family, degree; plus the continuity). Every class states them (table at the end of this
     #module); an instance may override, e.g. ``order`` is set per instance for the any-order spaces.
     #  continuity: 'C0' (globally continuous), 'NC' (continuous at face barycenters), 'DG' (discontinuous),
-    #              'Hdiv' (continuous normal component)
+    #              'Hdiv' (continuous normal component), 'Hcurl' (continuous tangential component)
     #  family:     'lagrange', 'bernstein', 'monomial', 'constant', 'crouzeix-raviart', 'p1-bubble',
-    #              'p1p0-bubble', 'rt0', 'bdm1'
+    #              'p1p0-bubble', 'rt0', 'bdm1', 'n0'
     #  order:      polynomial degree of the local space (0 for the constants)
     continuity = 'C0'
     family = 'lagrange'
@@ -4665,7 +4665,12 @@ class C0_AffineLinearOnSimplexWithNodalBasis(ParametricFiniteElementSpace):
         if ar.global_sync:
             #Read only this subdomain's nodes out of the global array. Slower
             #than pulling the whole array in, but it scales with memory.
-            numbering = self.mesh.globalMesh.nodeNumbering_subdomain2global
+            #the rows of this rank's nodes in the frame: the frame is in the writing run's node numbering, which
+            #another partition does not share (Archiver.frame_node_rows)
+            numbering = ar.frame_node_rows(self.mesh, tCount)
+            if numbering is None:
+                numbering = self.mesh.globalMesh.nodeNumbering_subdomain2global
+            numbering = np.asarray(numbering)
             permute = np.argsort(numbering)
             u.dof[permute] = dataset[numbering[permute].tolist()]
         else:
@@ -6160,64 +6165,12 @@ class _C0_AffinePolynomialSpace(ParametricFiniteElementSpace):
     def writeMeshXdmf(self,ar,name,t=0.0,init=False,meshChanged=False,arGrid=None,tCount=0):
         """
         Write the grid the fields of this space are attached to: every element split into order**nd linear
-        (multilinear on cubes) sub-cells whose vertices are the dof points (``dofMap.lagrangeNodesArray``), so a field is stored
-        as its complete dof vector (hot start reads it back exactly) and viewed as the piecewise-linear
-        interpolant of the dof values. For Lagrange spaces those are the nodal values; for Bernstein
-        spaces the picture is the control net (within O(h^2) of the function, inside its bounds).
+        (multilinear on cubes) sub-cells whose vertices are the dof points (``dofMap.lagrangeNodesArray``); see
+        :meth:`Archiver.XdmfWriter.writeMeshXdmf_C0PkSubcells`.
         """
-        mesh = self.mesh
-        dofMap = self.dofMap
-        nd = self.nSpace_global
-        mesh.writeMeshXdmf(ar,"Spatial_Domain",t,init,meshChanged,tCount=tCount)
-        spaceSuffix = "_"+self._archiveName()
-        writer = self.XdmfWriter
-        gridName = writer.setGridCollectionAndGridElements(init,ar,arGrid,t,spaceSuffix)
-        if writer._needsGrid(t):
-            #the space's mesh arrays: written when the mesh changed, else the step they were written at
-            meshStep, writeMesh = ar.mesh_step('mesh'+spaceSuffix, tCount, mesh, init or meshChanged)
-            subcells = self._subcells()
-            nSub = subcells.shape[0]
-            Xdmf_ElementTopology = self._xdmfTopology()
-            if ar.global_sync:
-                n_elements       = mesh.globalMesh.nElements_global*nSub
-                nodes_dims       = [dofMap.nDOF_all_processes,3]
-                elements_dataset = 'elements'+spaceSuffix+str(meshStep)
-                nodes_dataset    = 'nodes'+spaceSuffix+str(meshStep)
-            else:
-                n_elements       = mesh.nElements_global*nSub
-                nodes_dims       = [dofMap.nDOF,3]
-                elements_dataset = 'elements'+str(ar.rank)+spaceSuffix+str(meshStep)
-                nodes_dataset    = 'nodes'+str(ar.rank)+spaceSuffix+str(meshStep)
-            elements_dims = [n_elements,subcells.shape[1]]
-            elements_stem = 'elements'+spaceSuffix+str(meshStep)
-            nodes_stem    = 'nodes'+spaceSuffix+str(meshStep)
-            writer.arGrid = ar.write_grid(writer.arGridCollection,gridName,t,tCount)
-            ar.write_topology(writer.arGrid,Xdmf_ElementTopology,n_elements,
-                              elements_dims,elements_dataset,elements_stem,
-                              dtype=(dofMap.subdomain2global if ar.global_sync else dofMap.l2g))
-            ar.write_geometry(writer.arGrid,nodes_dims,nodes_dataset,nodes_stem,
-                              dtype=dofMap.lagrangeNodesArray)
-            def subElements(nElements):
-                return dofMap.l2g[:nElements][:,subcells].reshape(-1,subcells.shape[1])
-            if not ar.writesDatasets:
-                assert not ar.global_sync, "global_sync is not implemented for text heavy data"
-                if writeMesh:
-                    numpy.savetxt(ar.textDataDir+"/"+elements_stem+".txt",subElements(mesh.nElements_global),fmt='%d')
-                    numpy.savetxt(ar.textDataDir+"/"+nodes_stem+".txt",dofMap.lagrangeNodesArray)
-                return writer.arGrid
-            if writeMesh:
-                if ar.global_sync:
-                    owned = dofMap.dof_offsets_subdomain_owned
-                    ar.create_dataset_sync(elements_dataset,
-                                           offsets = nSub*numpy.asarray(mesh.globalMesh.elementOffsets_subdomain_owned),
-                                           data = dofMap.subdomain2global[subElements(mesh.nElements_owned)])
-                    ar.create_dataset_sync(nodes_dataset,
-                                           offsets = owned,
-                                           data = dofMap.lagrangeNodesArray[:owned[ar.rank+1]-owned[ar.rank]])
-                else:
-                    ar.create_dataset_async(elements_dataset,data = subElements(mesh.nElements_global))
-                    ar.create_dataset_async(nodes_dataset,data = dofMap.lagrangeNodesArray)
-        return writer.arGrid
+        return self.XdmfWriter.writeMeshXdmf_C0PkSubcells(ar,self.mesh,self.dofMap,self._archiveName(),
+                                                          self._subcells(),self._xdmfTopology(),
+                                                          t=t,init=init,meshChanged=meshChanged,arGrid=arGrid,tCount=tCount)
     def writeFunctionXdmf(self,ar,u,tCount=0,init=True):
         #the complete dof vector as a nodal field on the grid of writeMeshXdmf (the writer is generic)
         self.XdmfWriter.writeFunctionXdmf_C0P2Lagrange(ar,u,tCount=tCount,init=init)
@@ -9678,7 +9631,7 @@ if __name__ == '__main__':
 class HdivOnSimplex(LocalFunctionSpace):
     """
     The Raviart-Thomas spaces RT0 (``family='rt0'``) and RT1 (``'rt1'``) or the Brezzi-Douglas-Marini spaces
-    of degree 1 (``'bdm1'``) and 2 (``'bdm2'``) on the unit nd-simplex: vector-valued basis functions whose normal component on
+    of degree 1 (``'bdm1'``) and 2 (``'bdm2'``) on the unit nd-simplex (``'rt1m'`` is RT1 with moment face dofs, whose interpolant commutes with the divergence): vector-valued basis functions whose normal component on
     each face is single valued across elements. See :mod:`proteus.HdivSpaces` for the bases, the degrees of
     freedom (normal flux densities at points of the faces) and the Piola map.
 
@@ -10002,7 +9955,8 @@ class Hdiv_AffineOnSimplex(ParametricFiniteElementSpace):
     def interpolate(self,f,elements=None,returnDefect=False):
         """
         The dofs of the interpolant of the vector field f(x), x (..,3) -> (..,nd): the normal flux densities
-        at the face nodes, and for RT1 and BDM2 the interior moments (against the reference test fields, of the
+        at the face nodes (for ``rt1m``: the face moments against the P1 functions of the face, f being called with
+        the face quadrature points (nE,nd+1,nq,3) of every element, so that div(I f) is the L2 projection of div f), and for RT1 and BDM2 the interior moments (against the reference test fields, of the
         field pulled back by the inverse Piola map, evaluated by a degree-8 rule). The interpolant is exact on the
         space and, with a single-valued normal component of f, every element gives the same value for a shared dof.
         """
@@ -10012,8 +9966,19 @@ class Hdiv_AffineOnSimplex(ParametricFiniteElementSpace):
         normals = dm.elementOutwardNormals
         local = numpy.zeros(dm.l2g.shape,'d')
         nf = space.n_face_dofs
-        values = numpy.asarray(f(dm.elementDofPoints),dtype='d')
-        local[:,:nf] = dm.sign[:,:nf]*numpy.einsum('eid,eid->ei',normals[:,space.dof_face[:nf],:],values[:,:nf,:nd])
+        if space.moment:
+            #face moments against the P1 functions of the face: f at the face quadrature points of every element
+            X = numpy.asarray(self.mesh.nodeArray)
+            en = numpy.asarray(self.mesh.elementNodesArray)
+            pts = []
+            for fc in range(nd+1):
+                _,mu,_ = space.face_rule(fc)
+                pts.append(numpy.einsum('qv,evc->eqc',mu,X[en[:,list(space.faces[fc])]]))
+            fv = numpy.asarray(f(numpy.stack(pts,axis=1)),dtype='d')[...,:nd]      #(nE,nd+1,nq,nd)
+            local[:,:nf] = dm.sign[:,:nf]*space.dofs_from_face_values(fv,area_normal=normals)[:,:nf]
+        else:
+            values = numpy.asarray(f(dm.elementDofPoints),dtype='d')
+            local[:,:nf] = dm.sign[:,:nf]*numpy.einsum('eid,eid->ei',normals[:,space.dof_face[:nf],:],values[:,:nf,:nd])
         if space.n_interior_dofs > 0:
             xiq,_ = space.interior_points
             J = self.elementJacobians()
@@ -10023,7 +9988,10 @@ class Hdiv_AffineOnSimplex(ParametricFiniteElementSpace):
             xq = xq + numpy.einsum('eIi,qi->eqI',numpy.concatenate([J,numpy.zeros((J.shape[0],3-nd,nd))],axis=1),xiq)
             fq = numpy.asarray(f(xq),dtype='d')[...,:nd]
             fhat = numpy.abs(numpy.linalg.det(J))[:,None,None]*numpy.linalg.solve(J[:,None,:,:],fq[...,None])[...,0]
-            local[:,nf:] = space.dofs_from_values(numpy.zeros((local.shape[0],space.dim,nd)),interior=fhat)[:,nf:]
+            if space.moment:
+                local[:,nf:] = space.dofs_from_face_values(fv,area_normal=normals,interior=fhat)[:,nf:]
+            else:
+                local[:,nf:] = space.dofs_from_values(numpy.zeros((local.shape[0],space.dim,nd)),interior=fhat)[:,nf:]
         dof,defect,known = self._gatherDOFs(local,elements)
         return (dof,defect,known) if returnDefect else dof
 
@@ -10074,14 +10042,40 @@ class HdivOnCube(LocalFunctionSpace):
         nd = self.referenceElement.dim
         return self.space.tabulate(numpy.asarray(points,dtype='d').reshape(len(points),-1)[:,:nd])
 
+def cubeFaceCentreGeometry(X,elementNodes,nd,space):
+    """
+    For the general (multilinear) quadrilaterals and hexahedra x(xi) = sum_v N_v(xi) P_v: the area-weighted outward
+    normal N_f = |det J| J^{-T} Nhat_f (nE,2nd,nd) and the point x(xi_f) (nE,2nd,3) at the centre xi_f of every
+    face. Raises ValueError for an element whose Jacobian determinant is not of one sign at its corners (an
+    inverted or non-convex element: the Piola map with |det J| would not preserve the flux).
+    """
+    from . import CubeSpaces,HdivSpaces
+    en = numpy.asarray(elementNodes)
+    X = numpy.asarray(X)
+    nE = en.shape[0]
+    if nE == 0:
+        return numpy.zeros((0,2*nd,nd)),numpy.zeros((0,2*nd,3))
+    P = X[en]
+    corners = 2.0*numpy.array(CubeSpaces.CORNERS[nd],dtype='d')-1.0
+    _,Jc = HdivSpaces.cube_map(P,corners)
+    det = numpy.linalg.det(Jc)
+    if not ((det > 0).all(axis=1) | (det < 0).all(axis=1)).all():
+        raise ValueError("H(div) on cubes: an element has a Jacobian determinant of both signs (inverted or non-convex)")
+    x,J = HdivSpaces.cube_map(P,space.dof_points)
+    N = HdivSpaces.cube_area_normals(J)                         #(nE,2nd faces (the point),2nd,nd): face f of the point of face f
+    idx = numpy.arange(2*nd)
+    return N[:,idx,idx,:],x
+
 class CubeFaceDOFMap(FaceDOFMap):
     """
     DOF map of RT0 on quadrilateral and hexahedral meshes (:class:`HdivOnCube`): one dof per face, the flux
     through it along the face's *global* normal. Same rules and numbering as :class:`FaceDOFMap`; the sign
     of a face for an element compares the global normal (the face's vertices sorted by global number: the edge
     turned clockwise in 2D, the cross product of the two edges from the smallest vertex in 3D) with the
-    element's outward normal. The elements must be parallelograms / parallelepipeds.
+    element's outward normal. The elements must be parallelograms / parallelepipeds (``multilinear = True``, see
+    :class:`MultilinearCubeFaceDOFMap`: general multilinear elements, the normal taken at the face centre).
     """
+    multilinear = False
     def updateAfterParallelPartitioning(self,globalMesh):
         from . import HdivSpaces
         I = cmeshTools.INDEX_DTYPE
@@ -10096,8 +10090,12 @@ class CubeFaceDOFMap(FaceDOFMap):
         nFaceVertices = 2 if nd == 2 else 4
         faceDOF,cellDOF = self._layout(globalMesh,1,0)
         faceNodes = numpy.asarray(mesh.elementBoundaryNodesArray).reshape(nF,-1)[:,:nFaceVertices]
-        J,centre = cubeElementJacobians(X,elementNodes,nd) if nE > 0 else (numpy.zeros((0,nd,nd)),numpy.zeros((0,3)))
-        outwardNormals = HdivSpaces.cube_area_normals(J) if nE > 0 else numpy.zeros((0,2*nd,nd))
+        if self.multilinear:
+            #general quadrilaterals / hexahedra: the area normal and the point of a face at the face centre (xi_c)
+            outwardNormals,centrePoints = cubeFaceCentreGeometry(X,elementNodes,nd,space)
+        else:
+            J,centre = cubeElementJacobians(X,elementNodes,nd) if nE > 0 else (numpy.zeros((0,nd,nd)),numpy.zeros((0,3)))
+            outwardNormals = HdivSpaces.cube_area_normals(J) if nE > 0 else numpy.zeros((0,2*nd,nd))
         nFacesPerElement = 2*nd
         self.l2g = numpy.zeros((nE,space.dim),I)
         self.sign = numpy.ones((nE,space.dim),'d')
@@ -10133,7 +10131,10 @@ class CubeFaceDOFMap(FaceDOFMap):
             self.elementDofFaceCentroids[:,f,:] = X[local].mean(axis=1)
         #dof points: the face centres (images of the reference centres under x = c + J xi)
         self.elementDofPoints = numpy.zeros((nE,space.dim,3),'d')
-        self.elementDofPoints[:,:,:nd] = centre[:,None,:nd] + numpy.einsum('eIi,fi->efI',J,space.dof_points)
+        if self.multilinear:
+            self.elementDofPoints[:,:,:] = centrePoints
+        else:
+            self.elementDofPoints[:,:,:nd] = centre[:,None,:nd] + numpy.einsum('eIi,fi->efI',J,space.dof_points)
         self.elementOutwardNormals = outwardNormals
         self.dofPoints = numpy.zeros((self.nDOF,3),'d')
         self.dofPoints[self.l2g] = self.elementDofPoints
@@ -10147,6 +10148,11 @@ class CubeFaceDOFMap(FaceDOFMap):
             raise RuntimeError("CubeFaceDOFMap: elements disagree on the point of a shared dof or on a face normal by %g" % (self.conformityDefect,))
         self.max_dof_neighbors = 2*nFacesPerElement-1
         assert self.nDOF == 0 or self.l2g.max() < self.nDOF
+
+class MultilinearCubeFaceDOFMap(CubeFaceDOFMap):
+    """:class:`CubeFaceDOFMap` for general quadrilaterals and hexahedra (multilinear maps x(xi)): the outward normal
+    of a face used for the sign and for ``elementOutwardNormals`` is the area normal at the face centre."""
+    multilinear = True
 
 class Hdiv_AffineOnCube(Hdiv_AffineOnSimplex):
     """
@@ -10170,8 +10176,451 @@ class Hdiv_AffineOnCube(Hdiv_AffineOnSimplex):
                                                          LinearOnCubeWithNodalBasis(nd)),
                                               CubeFaceDOFMap(mesh,localFunctionSpace,nd))
     def elementJacobians(self):
-        """J (nE,nd,nd), J[eN,I,i] = d x_I / d xi_i with xi in [-1,1]^nd."""
+        """J (nE,nd,nd), J[eN,I,i] = d x_I / d xi_i with xi in [-1,1]^nd (parallelograms / parallelepipeds)."""
         return cubeElementJacobians(self.mesh.nodeArray,self.mesh.elementNodesArray,self.nSpace_global)[0]
+    def _vertexCoordinates(self):
+        return numpy.asarray(self.mesh.nodeArray)[numpy.asarray(self.mesh.elementNodesArray)]
+    def mapAt(self,xiArray):
+        """x (nE,nQ,3) and J (nE,nQ,nd,nd) of the element maps at the reference points xiArray (nQ,>=nd) of [-1,1]^nd
+        (J is constant on a parallelogram / parallelepiped, varies over a general quadrilateral / hexahedron)."""
+        from . import HdivSpaces
+        nd = self.nSpace_global
+        return HdivSpaces.cube_map(self._vertexCoordinates(),numpy.asarray(xiArray,dtype='d').reshape(len(xiArray),-1)[:,:nd])
+    def getVectorBasisValues(self,xiArray):
+        """Physical basis values (nE,nQ,dim,nd) at reference points xiArray (nQ,>=nd): J(xi) phihat(xi) / |det J(xi)|
+        (contravariant Piola map, J evaluated at the point) times the sign of the face."""
+        lfs = self.referenceFiniteElement.localFunctionSpace
+        _,J = self.mapAt(xiArray)
+        det = numpy.abs(numpy.linalg.det(J))
+        ref = lfs.tabulate(xiArray).values                              #(nQ,dim,nd)
+        values = numpy.einsum('eqIi,qni->eqnI',J,ref)/det[:,:,None,None]
+        return values*self.dofMap.sign[:,None,:,None]
+    def getBasisDivergences(self,xiArray=None):
+        """Divergence of every basis function: (nE,dim) on parallelograms / parallelepipeds (constant), or
+        (nE,nQ,dim) at reference points xiArray: div phihat / |det J(xi)| times the sign of the face."""
+        lfs = self.referenceFiniteElement.localFunctionSpace
+        sign = self.dofMap.sign
+        if xiArray is None:
+            if self.dofMap.multilinear:
+                raise ValueError("the divergence is not constant on a general quadrilateral / hexahedron: pass reference points")
+            detJ = numpy.abs(numpy.linalg.det(self.elementJacobians()))
+            return sign*lfs.space.divergence[None,:]/detJ[:,None]
+        _,J = self.mapAt(xiArray)
+        det = numpy.abs(numpy.linalg.det(J))
+        return sign[:,None,:]*lfs.tabulate(xiArray).grads[None,:,:]/det[:,:,None]
+    def interpolate(self,f,elements=None,returnDefect=False):
+        """
+        The dofs of the interpolant of the vector field f(x), x (..,3) -> (..,nd): the flux of f through every face
+        along the face's global normal, by a Gauss rule (3 points per direction) on the face with the area normal
+        |det J| J^{-T} nhat at each point, so that the interpolant commutes with the divergence (the flux through
+        the boundary of an element equals the integral of the divergence of the interpolant). ``f`` is called with
+        the face points (nE,2nd,nq,3) of every element. Exact on the space for affine elements; on a general
+        quadrilateral/hexahedron the fluxes of a field of the space are reproduced as well, as its normal component is
+        constant on a face with respect to the reference measure.
+        """
+        from . import HdivSpaces
+        dm = self.dofMap
+        space = self.referenceFiniteElement.localFunctionSpace.space
+        nd = self.nSpace_global
+        P = self._vertexCoordinates()
+        pts,nrm,wts = [],[],[]
+        for fc in range(space.dim):
+            xi,w = space.face_rule(fc)
+            x,J = HdivSpaces.cube_map(P,xi)
+            N = HdivSpaces.cube_area_normals(J)[:,:,fc,:]               #(nE,nq,nd) at the face points
+            pts.append(x); nrm.append(N); wts.append(w)
+        fv = numpy.asarray(f(numpy.stack(pts,axis=1)),dtype='d')[...,:nd]    #(nE,2nd,nq,nd)
+        local = numpy.stack([numpy.einsum('q,eqd,eqd->e',wts[fc],fv[:,fc],nrm[fc]) for fc in range(space.dim)],axis=1)
+        local = dm.sign*local
+        dof,defect,known = self._gatherDOFs(local,elements)
+        return (dof,defect,known) if returnDefect else dof
+
+class Hdiv_MultilinearOnCube(Hdiv_AffineOnCube):
+    """
+    RT0 on general quadrilateral and hexahedral meshes (multilinear maps x(xi), the elements need not be parallelograms
+    or parallelepipeds; a Jacobian determinant of both signs inside an element is refused): the basis is the
+    contravariant Piola image ``J(xi) phihat(xi) / |det J(xi)|`` of the reference RT0 functions with the Jacobian
+    evaluated at the point, so the flux through each face is the dof whatever the element, the divergence is
+    ``div phihat / |det J(xi)|`` (not constant), and the normal component is continuous across faces. The dof map
+    is :class:`MultilinearCubeFaceDOFMap`. Same interface as :class:`Hdiv_AffineOnCube`; ``elementJacobians`` is
+    not defined (use :meth:`mapAt`).
+    """
+    def __new__(cls,mesh=None,nd=3,family='rt0'):
+        return super(Hdiv_AffineOnSimplex,cls).__new__(cls)
+    def __init__(self,mesh,nd=3,family='rt0'):
+        self.family = family
+        localFunctionSpace = HdivOnCube(nd,family)
+        self.order = localFunctionSpace.order
+        ParametricFiniteElementSpace.__init__(self,
+                                              ReferenceFiniteElement(localFunctionSpace,
+                                                                     HdivInterpolationConditions(localFunctionSpace)),
+                                              AffineMaps(mesh,
+                                                         localFunctionSpace.referenceElement,
+                                                         LinearOnCubeWithNodalBasis(nd)),
+                                              MultilinearCubeFaceDOFMap(mesh,localFunctionSpace,nd))
+    def elementJacobians(self):
+        raise ValueError("the Jacobian of a general quadrilateral / hexahedron varies over the element: use mapAt(xi)")
+
+# ----------------------------------------------------------------------------------------------
+# H(curl)-conforming Nedelec space of the first kind, lowest order, on simplices (C8 round 9)
+# ----------------------------------------------------------------------------------------------
+class HcurlOnSimplex(LocalFunctionSpace):
+    """
+    The lowest-order Nedelec space of the first kind (``family='n0'``) on the unit nd-simplex (nd = 2, 3):
+    ``a + b x x`` (``a + b (-y,x)`` in 2D), one vector-valued basis function per edge whose tangential
+    component is constant on that edge and zero on the others. See :mod:`proteus.HcurlSpaces`.
+
+    ``basis[i](xi)`` returns a vector (nd,); ``tabulate(points)`` returns all of them with the (constant) curls
+    in ``.grads`` (nQ,dim,1) in 2D (the scalar curl) and (nQ,dim,3) in 3D. The scalar gradient and trace lists of
+    :class:`LocalFunctionSpace` are not defined for a vector-valued space and stay empty.
+    """
+    def __init__(self,nd=3,family='n0'):
+        from . import HcurlSpaces
+        self.referenceElement = ReferenceSimplex(nd)
+        self.space = HcurlSpaces.HcurlSpace(nd,family)
+        LocalFunctionSpace.__init__(self,self.space.dim,self.referenceElement)
+        self.family = family
+        self.order = self.space.order
+        self.vectorValued = True
+        self.basis = [(lambda xi,i=i: self.tabulate([xi]).values[0,i].copy()) for i in self.range_dim]
+        self.basisCurl = [(lambda xi,i=i: self.tabulate([xi]).grads[0,i].copy()) for i in self.range_dim]
+        self.basisHessians = []
+    def tabulate(self,points):
+        nd = self.referenceElement.dim
+        return self.space.tabulate(numpy.asarray(points,dtype='d').reshape(len(points),-1)[:,:nd])
+
+class HcurlInterpolationConditions(InterpolationConditions):
+    """The sample points of :class:`HcurlOnSimplex`: the edge midpoints. The dof is the circulation along the
+    edge; :meth:`Hcurl_AffineOnSimplex.interpolate` applies it with a line quadrature."""
+    def __init__(self,localFunctionSpace):
+        space = localFunctionSpace.space
+        InterpolationConditions.__init__(self,space.dim,localFunctionSpace.referenceElement)
+        self.space = space
+        self.quadraturePointArray = numpy.zeros((space.dim,3),'d')
+        self.quadraturePointArray[:,:space.d] = space.dof_points
+        self.nQuadraturePoints = space.dim
+
+class EdgeDOFMap(DOFMap):
+    """
+    DOF map of the Nedelec space (:class:`HcurlOnSimplex`): one dof per edge (the element boundaries in 2D,
+    the mesh edges in 3D), the circulation of the field along the edge.
+
+    **Orientation.** The global tangent of an edge points from its endpoint with the smaller *global* vertex
+    number (``nodeNumbering_subdomain2global``, never the subdomain-local number, which differs between the
+    ranks that share the edge) to the one with the larger. ``sign[eN,k]`` is +1 where the element's local edge
+    (first local vertex to second) points that way and -1 where it points the other way; the local basis
+    function, whose circulation is along the local edge, is multiplied by it. Every rank that holds the edge
+    computes the same tangent.
+
+    **Numbering.** The subdomain dofs are the subdomain edges, owned first (the mesh's order); the global dof of
+    an edge is its global edge number, so no communication is needed.
+
+    ``dofPoints`` (edge midpoints), ``edgeTangents`` (nDOF,3) (the vector from the smaller to the larger
+    global vertex) and ``elementEdges`` identify a dof geometrically. ``conformityDefect`` is the largest
+    disagreement between elements on a dof's midpoint or tangent; construction fails if it is not round-off
+    (``orient=False`` exists only to show that the check and the tests see a wrong map).
+    """
+    def __init__(self,mesh,localFunctionSpace,nd,orient=True):
+        self.nd = nd
+        self.localFunctionSpace = localFunctionSpace
+        self.orient = orient
+        DOFMap.__init__(self,0)
+        globalMesh = mesh.globalMesh if getattr(mesh,'globalMesh',None) is not None else mesh
+        self.updateAfterParallelPartitioning(globalMesh)
+
+    def updateAfterParallelPartitioning(self,globalMesh):
+        from . import Comm
+        I = cmeshTools.INDEX_DTYPE
+        mesh = globalMesh.subdomainMesh
+        space = self.localFunctionSpace.space
+        nd = self.nd
+        rank = Comm.get().rank()
+        elementNodes = numpy.asarray(mesh.elementNodesArray)
+        nE = elementNodes.shape[0]
+        X = numpy.asarray(mesh.nodeArray)
+        nodeNumbering = numpy.asarray(globalMesh.nodeNumbering_subdomain2global,dtype='i8')
+        if nd == 2:
+            nEdges = mesh.nElementBoundaries_global
+            edgeNodes = numpy.asarray(mesh.elementBoundaryNodesArray).reshape(nEdges,-1)[:,:2]
+            off = numpy.asarray(globalMesh.elementBoundaryOffsets_subdomain_owned,dtype='i8')
+            num = numpy.asarray(globalMesh.elementBoundaryNumbering_subdomain2global,dtype='i8')
+        else:
+            nEdges = mesh.nEdges_global
+            edgeNodes = numpy.asarray(mesh.edgeNodesArray).reshape(nEdges,-1)[:,:2]
+            off = numpy.asarray(globalMesh.edgeOffsets_subdomain_owned,dtype='i8')
+            num = numpy.asarray(globalMesh.edgeNumbering_subdomain2global,dtype='i8')
+        nOwned = int(off[rank+1]-off[rank])
+        assert nEdges >= nOwned and len(num) >= nEdges
+        assert (num[:nOwned] == off[rank] + numpy.arange(nOwned)).all(), "EdgeDOFMap: owned edges are not numbered contiguously"
+        #the subdomain dofs are the subdomain edges: owned first, then ghosts; one dof per edge
+        self.nDOF = nEdges
+        self.range_nDOF = range(self.nDOF)
+        self.nDOF_subdomain = self.nDOF
+        self.nDOF_subdomain_owned = nOwned
+        self.dof_offsets_subdomain_owned = off.astype(I)
+        self.nDOF_all_processes = int(off[-1])
+        self.subdomain2global = num[:nEdges].astype(I)
+        self.l2g = numpy.zeros((nE,space.dim),I)
+        self.sign = numpy.ones((nE,space.dim),'d')
+        self.elementDofPoints = numpy.zeros((nE,space.dim,3),'d')
+        self.elementTangents = numpy.zeros((nE,space.dim,3),'d')          #local first -> second vertex
+        self.elementGlobalTangents = numpy.zeros((nE,space.dim,3),'d')    #smaller -> larger global vertex
+        for k,(a,b) in enumerate(space.edges):
+            self.l2g[:,k] = SimplexEntityDOFMap._matchRows(edgeNodes,elementNodes[:,[a,b]],mesh.nNodes_global)
+            s = numpy.where(nodeNumbering[elementNodes[:,a]] < nodeNumbering[elementNodes[:,b]],1.0,-1.0)
+            if self.orient:
+                self.sign[:,k] = s
+            self.elementTangents[:,k,:] = X[elementNodes[:,b]] - X[elementNodes[:,a]]
+            self.elementGlobalTangents[:,k,:] = s[:,None]*self.elementTangents[:,k,:]
+            self.elementDofPoints[:,k,:] = 0.5*(X[elementNodes[:,a]] + X[elementNodes[:,b]])
+        self.dofPoints = numpy.zeros((self.nDOF,3),'d')
+        self.dofPoints[self.l2g] = self.elementDofPoints
+        self.lagrangeNodesArray = self.dofPoints
+        self.edgeTangents = numpy.zeros((self.nDOF,3),'d')
+        self.edgeTangents[self.l2g] = self.elementGlobalTangents
+        pointDefect = float(numpy.abs(self.dofPoints[self.l2g]-self.elementDofPoints).max()) if nE > 0 else 0.0
+        tangentDefect = float(numpy.abs(self.edgeTangents[self.l2g]-self.elementGlobalTangents).max()) if nE > 0 else 0.0
+        self.conformityDefect = max(pointDefect,tangentDefect)
+        scale = float(numpy.abs(X).max()) + 1.0 if nE > 0 else 1.0
+        if self.conformityDefect > 1.0e-9*scale:
+            #the tangent check is the only thing that fails with orient=False; a wrong map must not be built silently
+            if self.orient or pointDefect > 1.0e-9*scale:
+                raise RuntimeError("EdgeDOFMap: elements disagree on the midpoint or the tangent of a shared edge by %g" % (self.conformityDefect,))
+        #an edge couples to the edges of the elements around it
+        if isinstance(self.localFunctionSpace.referenceElement,ReferenceCube):
+            self.max_dof_neighbors = self._cubeMaxNeighbors(globalMesh)
+        else:
+            self.max_dof_neighbors = 3*globalMesh.max_nNodeNeighbors_node
+        assert self.nDOF == 0 or self.l2g.max() < self.nDOF
+
+    def _cubeMaxNeighbors(self,globalMesh):
+        """The most dofs sharing an element with one dof (itself included), the number of nonzeros per row of the
+        edge-edge coupling on quadrilaterals / hexahedra, where no node-neighbour count bounds it."""
+        import scipy.sparse as sparse
+        nE,dim = self.l2g.shape
+        if nE == 0:
+            return 0
+        A = sparse.csr_matrix((numpy.ones(nE*dim),(numpy.repeat(numpy.arange(nE),dim),self.l2g.ravel())),shape=(nE,self.nDOF))
+        C = (A.T @ A).tocsr()
+        return int(numpy.diff(C.indptr).max())
+
+class Hcurl_AffineOnSimplex(ParametricFiniteElementSpace):
+    """
+    The lowest-order Nedelec space of the first kind on a simplex mesh: piecewise ``a + b x x`` (3D) or
+    ``a + b (-y,x)`` (2D), tangential component continuous across edges (and faces), normal component not. Its curl
+    is piecewise constant (a scalar in 2D, a vector in 3D) and its normal component on a face is continuous.
+
+    The unknowns are scalars, one per edge: the circulation along the global tangent of the edge
+    (:class:`EdgeDOFMap`). A :class:`FiniteElementFunction` on this space holds them (``dim_dof=1``); the vector
+    field is obtained with :meth:`evaluate`, its curl with :meth:`curl`.
+
+    This class provides the space, its dof map and its evaluation; it is not used by any model yet, and it
+    does not write the archive.
+
+    ``getVectorBasisValues`` and ``getBasisCurls`` return the physical basis (covariant Piola map ``J^{-T}``;
+    curl ``J curlhat / det J`` with the signed determinant, times the sign of the edge) on every element.
+    The gradient of a P1 function is in the space: :meth:`gradientDOFs`.
+    """
+    def __init__(self,mesh,nd=3,family='n0'):
+        self.family = family
+        localFunctionSpace = HcurlOnSimplex(nd,family)
+        self.order = localFunctionSpace.order
+        ParametricFiniteElementSpace.__init__(self,
+                                              ReferenceFiniteElement(localFunctionSpace,
+                                                                     HcurlInterpolationConditions(localFunctionSpace)),
+                                              AffineMaps(mesh,
+                                                         localFunctionSpace.referenceElement,
+                                                         LinearOnSimplexWithNodalBasis(nd)),
+                                              EdgeDOFMap(mesh,localFunctionSpace,nd))
+    def elementJacobians(self):
+        """J (nE,nd,nd), J[eN,I,i] = d x_I / d xi_i, from the element vertices."""
+        nd = self.nSpace_global
+        X = numpy.asarray(self.mesh.nodeArray)
+        en = numpy.asarray(self.mesh.elementNodesArray)
+        return (X[en[:,1:]] - X[en[:,:1]])[:,:,:nd].transpose(0,2,1)
+    def getVectorBasisValues(self,xiArray):
+        """Physical basis values (nE,nQ,dim,nd) at reference points xiArray (nQ,>=nd)."""
+        lfs = self.referenceFiniteElement.localFunctionSpace
+        values = lfs.space.piola(self.elementJacobians(),lfs.tabulate(xiArray).values)
+        return values*self.dofMap.sign[:,None,:,None]
+    def getBasisCurls(self):
+        """Curl of every basis function: (nE,dim) in 2D, (nE,dim,3) in 3D (constant on an element)."""
+        lfs = self.referenceFiniteElement.localFunctionSpace
+        c = lfs.space.physical_curl(self.elementJacobians())
+        if self.nSpace_global == 2:
+            c = c[...,0]
+            return self.dofMap.sign*c
+        return self.dofMap.sign[:,:,None]*c
+    def evaluate(self,dof,xiArray):
+        """The vector field (nE,nQ,nd) with dofs ``dof`` at reference points xiArray (nQ,>=nd) of every element."""
+        return numpy.einsum('eqid,ei->eqd',self.getVectorBasisValues(xiArray),numpy.asarray(dof)[self.dofMap.l2g])
+    def curl(self,dof):
+        """The curl of the field with dofs ``dof``, constant on each element: (nE,) in 2D, (nE,3) in 3D."""
+        coef = numpy.asarray(dof)[self.dofMap.l2g]
+        c = self.getBasisCurls()
+        return numpy.einsum('ei,ei->e',c,coef) if self.nSpace_global == 2 else numpy.einsum('eik,ei->ek',c,coef)
+    def elementCirculations(self,dof):
+        """The circulation (nE,dim) of the field along every local edge (first to second local vertex)."""
+        return self.dofMap.sign*numpy.asarray(dof)[self.dofMap.l2g]
+    def gradientDOFs(self,u):
+        """The dofs of grad u for a P1 function with vertex values ``u`` (indexed by the mesh's node numbers): the
+        circulation along an edge is the difference of the end values, larger global vertex minus smaller."""
+        dm = self.dofMap
+        space = self.referenceFiniteElement.localFunctionSpace.space
+        en = numpy.asarray(self.mesh.elementNodesArray)
+        u = numpy.asarray(u,dtype='d')
+        local = numpy.stack([u[en[:,b]]-u[en[:,a]] for a,b in space.edges],axis=1)
+        dof,_,_ = self._gatherDOFs(dm.sign*local)
+        return dof
+    def _gatherDOFs(self,local,elements=None):
+        dm = self.dofMap
+        if elements is None:
+            elements = numpy.arange(local.shape[0])
+        total = numpy.zeros((dm.nDOF,),'d')
+        count = numpy.zeros((dm.nDOF,),'d')
+        numpy.add.at(total,dm.l2g[elements],local[elements])
+        numpy.add.at(count,dm.l2g[elements],1.0)
+        known = count > 0.0
+        dof = numpy.where(known,total/numpy.maximum(count,1.0),0.0)
+        defect = float(numpy.abs(local[elements]-dof[dm.l2g[elements]]).max()) if len(elements) > 0 else 0.0
+        return dof,defect,known
+    def interpolate(self,f,elements=None,returnDefect=False):
+        """
+        The dofs of the interpolant of the vector field f(x): the circulation along every edge, by a 5-point
+        Gauss rule, f being called with the quadrature points (nE,dim,nq,3) of every element's edges and returning
+        (nE,dim,nq,>=nd). The interpolant is exact on the space and, with a single-valued tangential component of f,
+        every element gives the same value for a shared edge. ``curl(I f)`` is the L2 projection of curl f onto
+        the piecewise constants (the interpolant commutes with the curl).
+        """
+        from . import HcurlSpaces
+        dm = self.dofMap
+        space = self.referenceFiniteElement.localFunctionSpace.space
+        nd = self.nSpace_global
+        X = numpy.asarray(self.mesh.nodeArray)
+        en = numpy.asarray(self.mesh.elementNodesArray)
+        s,w = HcurlSpaces.edge_rule()
+        pts = numpy.stack([X[en[:,a]][:,None,:] + s[None,:,None]*(X[en[:,b]]-X[en[:,a]])[:,None,:] for a,b in space.edges],axis=1)
+        fv = numpy.asarray(f(pts),dtype='d')[...,:nd]                         #(nE,dim,nq,nd)
+        local = dm.sign*numpy.einsum('q,ekq->ek',w,numpy.einsum('ekqd,ekd->ekq',fv,dm.elementTangents[:,:,:nd]))
+        dof,defect,known = self._gatherDOFs(local,elements)
+        return (dof,defect,known) if returnDefect else dof
+
+# ----------------------------------------------------------------------------------------------
+# N0 on quadrilaterals and hexahedra (C8 round 10)
+# ----------------------------------------------------------------------------------------------
+class HcurlOnCube(LocalFunctionSpace):
+    """
+    The lowest-order Nedelec space of quadrilaterals and hexahedra on the reference cell [-1,1]^nd:
+    ``Q_{0,1} x Q_{1,0}`` in 2D, ``Q_{0,1,1} x Q_{1,0,1} x Q_{1,1,0}`` in 3D, one vector-valued function per edge
+    (:class:`proteus.HcurlSpaces.HcurlCubeSpace`). ``tabulate(points)`` returns the values (nQ,dim,nd) with the
+    curls (not constant in 3D) in ``.grads`` (nQ,dim,1) in 2D and (nQ,dim,3) in 3D.
+    """
+    def __init__(self,nd=3,family='n0'):
+        from . import HcurlSpaces
+        self.referenceElement = ReferenceCube(nd)
+        self.space = HcurlSpaces.HcurlCubeSpace(nd,family)
+        LocalFunctionSpace.__init__(self,self.space.dim,self.referenceElement)
+        self.family = family
+        self.order = self.space.order
+        self.vectorValued = True
+        self.basis = [(lambda xi,i=i: self.tabulate([xi]).values[0,i].copy()) for i in self.range_dim]
+        self.basisCurl = [(lambda xi,i=i: self.tabulate([xi]).grads[0,i].copy()) for i in self.range_dim]
+        self.basisHessians = []
+    def tabulate(self,points):
+        nd = self.referenceElement.dim
+        return self.space.tabulate(numpy.asarray(points,dtype='d').reshape(len(points),-1)[:,:nd])
+
+class Hcurl_MultilinearOnCube(Hcurl_AffineOnSimplex):
+    """
+    The lowest-order Nedelec space of the first kind on a quadrilateral or hexahedral mesh of any shape (multilinear
+    maps x(xi); parallelograms and parallelepipeds, rectangular grids, are the affine special case; an element whose
+    Jacobian determinant is not of one sign at its corners is refused). The tangential component is continuous across
+    edges and faces, the normal component is not.
+
+    The unknowns are scalars, one per mesh edge (:class:`EdgeDOFMap`, the same global tangent rule as the simplex
+    space: from the smaller to the larger global vertex number): the circulation along the (straight) edge. The basis
+    is the covariant Piola image ``J(xi)^{-T} phihat(xi)`` of the reference functions with the Jacobian at the
+    point, so the circulation along every edge is the dof whatever the element. The curl is
+    ``J(xi) curlhat(xi) / det J(xi)`` (3D), ``curlhat / det J(xi)`` (2D) with the SIGNED determinant: exact for the
+    multilinear map (the covariant map commutes with the curl), but not constant on an element, and on a
+    quadrilateral that is not a parallelogram the curl space is ``{c / det J}``, not the constants (the rotation by 90 degrees
+    of the RT0 of round 8, with the same limits). The gradient of an isoparametric Q1 function is in the space whatever the
+    element (:meth:`gradientDOFs`).
+
+    Same interface as :class:`Hcurl_AffineOnSimplex` except that the basis, the curls and the curl of a field
+    are functions of reference points (``getBasisCurls(xi)``, ``curl(dof,xi)``); ``elementJacobians`` is not
+    defined (use :meth:`mapAt`). ``family`` is ``'n0'``. Not used by any model; the archive does not write it.
+    """
+    def __new__(cls,mesh=None,nd=3,family='n0'):
+        return super(Hcurl_AffineOnSimplex,cls).__new__(cls)
+    def __init__(self,mesh,nd=3,family='n0'):
+        self.family = family
+        localFunctionSpace = HcurlOnCube(nd,family)
+        self.order = localFunctionSpace.order
+        ParametricFiniteElementSpace.__init__(self,
+                                              ReferenceFiniteElement(localFunctionSpace,
+                                                                     HcurlInterpolationConditions(localFunctionSpace)),
+                                              AffineMaps(mesh,
+                                                         localFunctionSpace.referenceElement,
+                                                         LinearOnCubeWithNodalBasis(nd)),
+                                              EdgeDOFMap(mesh,localFunctionSpace,nd))
+        from . import CubeSpaces,HdivSpaces
+        if mesh.nElements_global > 0:
+            corners = 2.0*numpy.array(CubeSpaces.CORNERS[nd],dtype='d')-1.0
+            det = numpy.linalg.det(HdivSpaces.cube_map(self._vertexCoordinates(),corners)[1])
+            if not ((det > 0).all(axis=1) | (det < 0).all(axis=1)).all():
+                raise ValueError("H(curl) on cubes: an element has a Jacobian determinant of both signs (inverted or non-convex)")
+    def elementJacobians(self):
+        raise ValueError("the Jacobian of a general quadrilateral / hexahedron varies over the element: use mapAt(xi)")
+    def _vertexCoordinates(self):
+        return numpy.asarray(self.mesh.nodeArray)[numpy.asarray(self.mesh.elementNodesArray)]
+    def mapAt(self,xiArray):
+        """x (nE,nQ,3) and J (nE,nQ,nd,nd) of the element maps at the reference points xiArray (nQ,>=nd) of [-1,1]^nd."""
+        from . import HdivSpaces
+        nd = self.nSpace_global
+        return HdivSpaces.cube_map(self._vertexCoordinates(),numpy.asarray(xiArray,dtype='d').reshape(len(xiArray),-1)[:,:nd])
+    def getVectorBasisValues(self,xiArray):
+        """Physical basis values (nE,nQ,dim,nd) at reference points xiArray (nQ,>=nd): J(xi)^{-T} phihat(xi) (covariant
+        Piola map, no determinant) times the sign of the edge."""
+        lfs = self.referenceFiniteElement.localFunctionSpace
+        _,J = self.mapAt(xiArray)
+        values = lfs.space.piola(J,lfs.tabulate(xiArray).values)
+        return values*self.dofMap.sign[:,None,:,None]
+    def getBasisCurls(self,xiArray):
+        """Curl of every basis function at reference points xiArray: (nE,nQ,dim) in 2D, (nE,nQ,dim,3) in 3D."""
+        lfs = self.referenceFiniteElement.localFunctionSpace
+        _,J = self.mapAt(xiArray)
+        c = lfs.space.physical_curl(J,lfs.tabulate(xiArray).grads)
+        sign = self.dofMap.sign[:,None,:]
+        if self.nSpace_global == 2:
+            return sign*c[...,0]
+        return sign[...,None]*c
+    def curl(self,dof,xiArray):
+        """The curl (nE,nQ) in 2D, (nE,nQ,3) in 3D of the field with dofs ``dof`` at reference points xiArray."""
+        coef = numpy.asarray(dof)[self.dofMap.l2g]
+        c = self.getBasisCurls(xiArray)
+        return numpy.einsum('eqi,ei->eq',c,coef) if self.nSpace_global == 2 else numpy.einsum('eqik,ei->eqk',c,coef)
+    def gradientDOFs(self,u):
+        """The dofs of grad u for an isoparametric Q1 function with vertex values ``u`` (indexed by the mesh's node
+        numbers): the end differences along the edges, as for the simplex space. In the space whatever the element."""
+        return Hcurl_AffineOnSimplex.gradientDOFs(self,u)
+    def interpolate(self,f,elements=None,returnDefect=False):
+        """
+        The dofs of the interpolant of the vector field f(x): the circulation along every (straight) edge by a 5-point
+        Gauss rule; ``f`` is called with the edge points (nE,dim,nq,3) of every element and returns (nE,dim,nq,>=nd).
+        Exact on the space on any element; ``curl(I f)`` has the circulations of f around every face of the cell as its
+        face integrals (the interpolant commutes with the curl on the cell boundaries).
+        """
+        dm = self.dofMap
+        space = self.referenceFiniteElement.localFunctionSpace.space
+        nd = self.nSpace_global
+        P = self._vertexCoordinates()
+        s,w = space.edge_rule()
+        pts = numpy.stack([P[:,a,:][:,None,:] + s[None,:,None]*(P[:,b,:]-P[:,a,:])[:,None,:] for a,b in space.edges],axis=1)
+        fv = numpy.asarray(f(pts),dtype='d')[...,:nd]                         #(nE,dim,nq,nd)
+        local = dm.sign*numpy.einsum('q,ekq->ek',w,numpy.einsum('ekqd,ekd->ekq',fv,dm.elementTangents[:,:,:nd]))
+        dof,defect,known = self._gatherDOFs(local,elements)
+        return (dof,defect,known) if returnDefect else dof
 
 #-- the space interface table (C0 round 12): see ParametricFiniteElementSpace ---------------------------------
 def _declareSpaceInterface():
@@ -10197,10 +10646,13 @@ def _declareSpaceInterface():
         C0_AffineP1P0BubbleOnSimplexWithNodalBasis: ('C0','p1p0-bubble',1),
         Hdiv_AffineOnSimplex: ('Hdiv',None,None),
         Hdiv_AffineOnCube: ('Hdiv','rt0',0),
+        Hdiv_MultilinearOnCube: ('Hdiv','rt0',0),
+        Hcurl_AffineOnSimplex: ('Hcurl','n0',0),
+        Hcurl_MultilinearOnCube: ('Hcurl','n0',0),
     }
     cubes = (C0_LinearOnCubeWithNodalBasis,C0_AffineLinearOnCubeWithNodalBasis,C0_LagrangeOnCubeWithNodalBasis,
              C0_AffineLagrangeOnCubeWithNodalBasis,C0_BernsteinOnCube,C0_AffineBernsteinOnCube,C0_AffinePolynomialOnCube,
-             Hdiv_AffineOnCube)
+             Hdiv_AffineOnCube,Hdiv_MultilinearOnCube,Hcurl_MultilinearOnCube)
     for cls in cubes:
         cls.cell = 'cube'
     for cls,(continuity,family,order) in table.items():

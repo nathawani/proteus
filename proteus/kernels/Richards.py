@@ -11,11 +11,14 @@ from proteus.Transport import TC_base, NonlinearEquation, logEvent, memory
 from proteus.Transport import FluxBoundaryConditions, Comm, cfemIntegrals
 from proteus.Transport import DOFBoundaryConditions, Quadrature
 from proteus import cArgumentsDict
+from proteus import BoundaryKinds
 from proteus.LinearAlgebraTools import SparseMat
 from proteus import TimeIntegration
 from proteus.NonlinearSolvers import ExplicitLumpedMassMatrixForRichards
 import proteus.Transport
 import proteus.TransportCoefficients
+#: False restores the behaviour before C0 round 22 (a control for the tests): the seepage flips stay in the kernel's cached copy
+HAND_BACK_SEEPAGE_FLIPS = True
 #from proteus.NonlinearSolvers import Newton
 
 #: Coefficients(diagnostics=...): the run-time diagnostics a Richards model can log, each off by default since
@@ -92,7 +95,10 @@ class ThetaScheme(TimeIntegration.BackwardEuler):
         if t.use_rho_nodal:
             t.rho_nodal_old[:] = t.rho_nodal
             t.use_rho_nodal_old = 1
-class RKEV(TimeIntegration.SSP):
+from proteus.kernels.SSPStages import SSPStageState
+
+
+class RKEV(SSPStageState, TimeIntegration.SSP):
     from proteus import TimeIntegration
     """
     Wrapper for SSPRK time integration using EV
@@ -300,6 +306,16 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  PSK_type='VG',
                  diagonal_conductivity=True,
                  getSeepageFace=None,
+                 # SEEPAGE FACE ACTIVE SET (read only when getSeepageFace is given). 'lagged' decides which points of a seepage face
+                 # are open (psi = 0, outflow) and which are closed once per step, from the accepted state at the old time level
+                 # (Richards.updateSeepageFace), so the residual is smooth in psi within the step; 'newton' decides at every
+                 # residual evaluation from the current iterate. The edge-based schemes (STABILIZATION_TYPE > 0) apply the
+                 # boundary row as an IIPG block inside the clipped, upwinded transport matrix plus a penalty term, so their row
+                 # is not a pointwise function of psi, jumps where the face opens or closes, and Newton 2-cycles there
+                 # ('newton' is the behaviour before C0 round 26); STABILIZATION_TYPE 0 integrates the whole consistent flux
+                 # max(0, v.n + penalty psi), which is continuous. 'auto' (default): 'lagged' for the edge-based schemes, 'newton'
+                 # for STABILIZATION_TYPE 0, so decks that never cycled do not change.
+                 seepage_active_set='auto',
                  # WEAK (IIPG) DIRICHLET PENALTY
                  # Overrides NumericalFlux.Richards_IIPG_exterior's class default
                  # for this model only; None leaves the numerical flux alone.
@@ -375,6 +391,9 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         reaction={0:{0:'linear'}}
         hamiltonian={}
         self.getSeepageFace=getSeepageFace
+        if seepage_active_set not in ('auto', 'lagged', 'newton'):
+            raise ValueError("seepage_active_set must be 'auto', 'lagged' or 'newton', not %r" % (seepage_active_set,))
+        self.seepage_active_set=seepage_active_set      # 'auto' is resolved once STABILIZATION_TYPE is known (below)
         # Read back in LevelModel.__init__ right after the numerical flux is
         # built, before ebq_global['penalty']/ebqe['penalty'] are filled.
         self.penalty_constant=penalty_constant
@@ -470,6 +489,8 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
             self.STABILIZATION_TYPE = stabilization_types[STABILIZATION_TYPE]
         except:
             raise ValueError("STABILIZATION_TYPE must be one of "+str(stabilization_types.keys())+" not "+STABILIZATION_TYPE)
+        if self.seepage_active_set == 'auto':
+            self.seepage_active_set = 'lagged' if self.STABILIZATION_TYPE > 0 else 'newton'
         
         # EDGE BASED (AND ENTROPY) VISCOSITY
         self.LUMPED_MASS_MATRIX = LUMPED_MASS_MATRIX
@@ -604,6 +625,12 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         checkCoupledQuadrature(self.model, 'Richards',
                                self.densityModel, 'density (transport) model')
 
+    def postStep(self, t, firstStep=False):
+        # an accepted step: the seepage faces' open/closed set of the next step is decided from this state
+        if getattr(self, 'seepage_active_set', None) == 'lagged' and hasattr(self, 'model'):
+            self.model.u_seepage_old = self.model.u[0].dof.copy()
+        return super().postStep(t, firstStep)
+
     def preStep(self, t, firstStep=False):
         # NODAL WATER SOURCE, before the uncoupled early return so a standalone
         # flow run gets it too.  P1, so DOF i is mesh node i.
@@ -699,7 +726,7 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         try:
             nf = getattr(self.model, 'numericalFlux', None)
             if nf is not None and ('advectiveFlux', 0) in self.model.ebqe:
-                isdb = np.asarray(nf.isDOFBoundary[0])
+                isdb = np.asarray(BoundaryKinds.kernelIsDOFBoundary(self.model, 0))   # weak + strong faces: both keep their datum
                 psi_tr = np.asarray(self.model.ebqe[('u', 0)])
                 psi_bc = np.asarray(nf.ebqe[('u', 0)])
                 pen = np.asarray(self.model.ebqe['penalty'])
@@ -950,6 +977,14 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
    
         
 class LevelModel(proteus.Transport.OneLevelTransport):
+    def _handBackSeepageFlips(self):
+        """The kernel flips isDOFBoundary in place on seepage faces; with a declared strong face it flipped the cached union, not the flux
+        class's array (BoundaryKinds.handBackKernelFlips)."""
+        if self.coefficients.getSeepageFace is not None and HAND_BACK_SEEPAGE_FLIPS:
+            BoundaryKinds.handBackKernelFlips(self, 0, np.asarray(self.coefficients.isSeepageFace) != 0)
+
+    # per-face boundary kinds (BoundaryKinds); the kernel has no force-strong flag, it reads isDOFBoundary_u per face point
+    implementsBoundaryKinds = True
     nCalls=0
     def __init__(self,
                  uDict,
@@ -1004,6 +1039,9 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             for ci in range(1,coefficients.nc):
                 assert self.u[ci].femSpace.sameSpaceAs(self.u[0].femSpace), "to reuse_test_trial_quad all femSpaces must be the same!"
         self.u_dof_old = None
+        #the accepted state the seepage faces' open/closed set is decided from (Coefficients.postStep keeps it current; None until the
+        #first residual call, which takes the state it finds). u_dof_old is not it: only ThetaScheme moves u_dof_old.
+        self.u_seepage_old = None
         ## Simplicial Mesh
         self.mesh = self.u[0].femSpace.mesh #assume the same mesh for  all components for now
         self.testSpace = testSpaceDict
@@ -1479,8 +1517,19 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         self.MOVING_DOMAIN=0.0
         if self.mesh.nodeVelocityArray is None:
             self.mesh.nodeVelocityArray = np.zeros(self.mesh.nodeArray.shape,'d')
+        # forceStrongConditions of the coefficients makes EVERY Dirichlet face strong. A declared setter says per face instead
+        # (BoundaryKinds): its 'strong' faces have the rows of their dofs replaced (the existing force-strong code), the
+        # others stay weak; the kernel reads isDOFBoundary_u as the weak faces and the strong ones (kernelIsDOFBoundary)
+        self.forceStrongAllFaces = bool(self.coefficients.forceStrongConditions)
+        self.forceStrongConditions = self.forceStrongAllFaces
         self.dirichletConditionsForceDOF = {}
-        if self.coefficients.forceStrongConditions:
+        self.declaredBoundaryKinds = BoundaryKinds.declaresKinds(dofBoundaryConditionsSetterDict.get(0))
+        if self.declaredBoundaryKinds:
+            self.dirichletConditionsForceDOF = BoundaryKinds.strongRowsFromDeclared(
+                self, dofBoundaryConditionsSetterDict, [0],
+                refuseLegacyFlag="forceStrongConditions" if self.forceStrongAllFaces else None)
+            self.forceStrongConditions = True
+        elif self.forceStrongConditions:
             for cj in range(self.nc):
                 self.dirichletConditionsForceDOF[cj] = DOFBoundaryConditions(self.u[cj].femSpace,dofBoundaryConditionsSetterDict[cj],weakDirichletConditions=False)
    
@@ -2192,7 +2241,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         #self.shockCapturing.lag=True
         self.bc_mask = np.ones_like(self.u[0].dof)
             
-        if self.coefficients.forceStrongConditions:
+        if self.forceStrongConditions:
             self.bc_mask = np.ones_like(self.u[0].dof)
             for cj in range(len(self.dirichletConditionsForceDOF)):
                 for dofN,g in list(self.dirichletConditionsForceDOF[cj].DOFBoundaryConditionsDict.items()):
@@ -2298,7 +2347,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["elementBoundaryLocalElementBoundariesArray"] = self.mesh.elementBoundaryLocalElementBoundariesArray
         argsDict["ebqe_velocity_ext"] = self.ebqe[('velocity',0)]
         argsDict["ebqe_velocity_ext_couple"] = self.ebqe[('velocity_couple',0)]      
-        argsDict["isDOFBoundary_u"] = self.numericalFlux.isDOFBoundary[0]
+        argsDict["isDOFBoundary_u"] = BoundaryKinds.kernelIsDOFBoundary(self, 0)
         argsDict["ebqe_bc_u_ext"] = self.numericalFlux.ebqe[('u',0)]
         argsDict["isFluxBoundary_u"] = self.ebqe[('advectiveFlux_bc_flag',0)]
         argsDict["ebqe_bc_flux_ext"] = self.ebqe[('advectiveFlux_bc',0)]
@@ -2416,6 +2465,16 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         #     with open("seepage_flux_try.txt", "a") as f:
         #         f.write(f"Rank {rank}:, {self.timeIntegration.t:.6f}, {seepage_flux_value:.8f}\n")
 
+        holdSeepage = self.coefficients.getSeepageFace is not None and self.coefficients.seepage_active_set == 'lagged'
+        argsDict["SEEPAGE_HOLD"] = int(holdSeepage)
+        if holdSeepage:
+            # the open/closed set of the seepage faces from the last accepted state, the same at every Newton iterate, FCT
+            # phase and retry of the step; the residual below only reads it
+            if self.u_seepage_old is None:
+                self.u_seepage_old = self.u[0].dof.copy()
+            argsDict["u_dof"] = self.u_seepage_old
+            self.richards.updateSeepageFace(argsDict)
+            argsDict["u_dof"] = self.u[0].dof
         if (self.kernelStabilizationType() == 0):  # SUPG
             self.calculateResidual = self.richards.calculateResidual
             self.calculateJacobian = self.richards.calculateJacobian
@@ -2446,6 +2505,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             argsDict["globalResidual"] = r
             argsDict["LSCHEME_L"] = 0.0
         self.calculateResidual(argsDict)
+        self._handBackSeepageFlips()
         self._logBoundaryFluxSplit()
         # if getattr(self, "_theta_log_count", 0) < 5:
         #     q_theta = self.q[('theta',0)]
@@ -2464,7 +2524,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         #self.q[('mt',0)] *= self.timeIntegration.alpha_bdf
         #self.q[('mt',0)] += self.timeIntegration.beta_bdf[0]
         #self.timeIntegration.calculateElementCoefficients(self.q)
-        if self.coefficients.forceStrongConditions:#
+        if self.forceStrongConditions:#
             for cj in range(len(self.dirichletConditionsForceDOF)):#
                 for dofN,g in list(self.dirichletConditionsForceDOF[cj].DOFBoundaryConditionsDict.items()):
                      r[self.offset[cj]+self.stride[cj]*dofN] = 0
@@ -2622,7 +2682,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             flux = self.ebqe[('advectiveFlux', 0)]
             bflux = self.ebqe[('bflux', 0)]
             rho = self.ebqe['rho']
-            isdb = (self.numericalFlux.isDOFBoundary[0] == 1)
+            isdb = (BoundaryKinds.kernelIsDOFBoundary(self, 0) == 1)
             owned = self._ownedExteriorFaceMask()
             if owned is not None:
                 isdb = isdb & owned[:, np.newaxis]
@@ -2768,7 +2828,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["elementBoundaryElementsArray"] = self.mesh.elementBoundaryElementsArray
         argsDict["elementBoundaryLocalElementBoundariesArray"] = self.mesh.elementBoundaryLocalElementBoundariesArray
         argsDict["ebqe_velocity_ext"] = self.ebqe['velocity',0]
-        argsDict["isDOFBoundary_u"] = self.numericalFlux.isDOFBoundary[0]
+        argsDict["isDOFBoundary_u"] = BoundaryKinds.kernelIsDOFBoundary(self, 0)
         argsDict["ebqe_bc_u_ext"] = self.numericalFlux.ebqe[('u',0)]
         argsDict["isFluxBoundary_u"] = self.ebqe[('advectiveFlux_bc_flag',0)]
         argsDict["ebqe_bc_flux_ext"] = self.ebqe[('advectiveFlux_bc',0)]
@@ -2817,6 +2877,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["USE_NEWTON_INVERT"] = 1 if (self.coefficients.FCT==1 and self.coefficients.nd > 1
                                               and self.coefficients.PSK_type != 3) else 0
         self.richards.invert(argsDict)
+        self._handBackSeepageFlips()
      
     def getJacobian(self,jacobian):
         if (self.kernelStabilizationType() == 0 and not self.defectCorrection()):  # SUPG
@@ -2896,7 +2957,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["elementBoundaryElementsArray"] = self.mesh.elementBoundaryElementsArray
         argsDict["elementBoundaryLocalElementBoundariesArray"] = self.mesh.elementBoundaryLocalElementBoundariesArray
         argsDict["ebqe_velocity_ext"] = self.ebqe['velocity',0 ]
-        argsDict["isDOFBoundary_u"] = self.numericalFlux.isDOFBoundary[0]
+        argsDict["isDOFBoundary_u"] = BoundaryKinds.kernelIsDOFBoundary(self, 0)
         argsDict["ebqe_bc_u_ext"] = self.numericalFlux.ebqe[('u',0)]
         argsDict["isFluxBoundary_u"] = self.ebqe[('advectiveFlux_bc_flag',0)]
         argsDict["ebqe_bc_flux_ext"] = self.ebqe[('advectiveFlux_bc',0)]
@@ -2909,7 +2970,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         if not self.defectCorrection():
             self.calculateJacobian(argsDict)
         # else: the L-scheme matrix was assembled with the residual (see getResidual)
-        if self.coefficients.forceStrongConditions:
+        if self.forceStrongConditions:
             for dofN in list(self.dirichletConditionsForceDOF[0].DOFBoundaryConditionsDict.keys()):
                 global_dofN = self.offset[0]+self.stride[0]*dofN
                 self.nzval[np.where(self.colind == global_dofN)] = 0.0 #column

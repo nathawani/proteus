@@ -11,6 +11,7 @@ from proteus.Transport import Quadrature, logEvent, memory, BackwardEuler
 from proteus.Transport import FluxBoundaryConditions, Comm, DOFBoundaryConditions
 from proteus.Transport import cfemIntegrals, globalMax, SparseMat
 from proteus import cArgumentsDict
+from proteus import BoundaryKinds
 import proteus.NumericalFlux
 import proteus.TimeIntegration
 import proteus.Transport
@@ -110,6 +111,9 @@ class RKEV(proteus.TimeIntegration.SSP):
         if self.transport.wall_dof is None:
             self.transport.setWallDOFs()
         argsDict["wall_dof"] = self.transport.wall_dof
+        argsDict["weak_dof"] = self.transport.weak_dof
+        for name, a in zip(("h", "hu", "hv", "heta", "hw", "hbeta"), self.transport.weak_data):
+            argsDict["weak_%s_dof" % name] = a
         argsDict["porosity_dof"] = self.transport.coefficients.porosity_dof
         adjusted_maxCFL = self.transport.dsw_2d.calculateEdgeBasedCFL(argsDict)
 
@@ -338,7 +342,13 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  INTEGRATE_BY_PARTS_WALLS=1,
                  porosity=None,
                  drag_alpha=None,
-                 drag_beta=None):
+                 drag_beta=None,
+                 wall_function=None):
+        # wall_function([x, y]) -> bool: which boundary nodes are no-flux walls (as in SW2DCV.Coefficients; the other
+        # boundary nodes keep the natural boundary flux, i.e. they are open). None: all boundary nodes with
+        # reflecting_BCs, else nodes flagged 99. Before 2026-12-11 the deck's boundaryConditions['walls'] was never read by
+        # the GN model, so a deck that declared its channel walls that way ran with open side boundaries.
+        self.wall_function = wall_function
         # Canopy model, as in SW2DCV.Coefficients: porosity phi and
         # Darcy-Forchheimer drag -(alpha + beta |u|) h u per unit plan area.
         self.porosity = porosity
@@ -488,9 +498,12 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         pass
 
     def preStep(self, t, firstStep=False):
+        if self.model.weakDirichletNodes is not None:
+            self.model.updateWeakDirichlet(t)
         if firstStep:
-            # Init boundaryIndex
-            assert self.model.boundaryIndex is None and self.model.normalx is not None, "Check boundaryIndex, normalx and normaly"
+            # Init boundaryIndex (again, when the first step is retried: preStep runs with firstStep True until a step is
+            # taken, and the rebuild gives the same arrays)
+            assert self.model.normalx is not None, "Check normalx and normaly"
             self.model.boundaryIndex = []
             for i in range(self.model.normalx.size):
                 if self.model.normalx[i] != 0 or self.model.normaly[i] != 0:
@@ -548,6 +561,8 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         yield ArchiveField("eta", self.b.dof + lm.u[0].dof)
 
 class LevelModel(proteus.Transport.OneLevelTransport):
+    # per-face boundary kinds (BoundaryKinds): strong and none only; the edge based kernel never reads isDOFBoundary
+    implementsBoundaryKinds = True
     nCalls = 0
 
     def __init__(self,
@@ -1108,9 +1123,18 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             self.mesh.nodeVelocityArray = np.zeros(
                 self.mesh.nodeArray.shape, 'd')
         # cek/ido todo replace python loops in modules with optimized code if possible/necessary
+        # forceStrongConditions (default True here) makes every Dirichlet face strong. A declared setter says per face
+        # instead (BoundaryKinds): its 'strong' faces have their rows replaced, the declared-open ones have no condition;
+        # a weak face is a ghost-state boundary flux of all six unknowns (setWeakDOFs), the rows stay unknowns
         self.forceStrongConditions = self.coefficients.forceStrongConditions
         self.dirichletConditionsForceDOF = {}
-        if self.forceStrongConditions:
+        declaredRows = BoundaryKinds.strongOnlyRows(self, dofBoundaryConditionsSetterDict, list(range(self.nc)), 'GN_SW2DCV',
+                                                    weakKernel=True)
+        self.weakDirichletDeclared = declaredRows is not None
+        if declaredRows is not None:
+            self.dirichletConditionsForceDOF = declaredRows
+            self.forceStrongConditions = True
+        elif self.forceStrongConditions:
             for cj in range(self.nc):
                 self.dirichletConditionsForceDOF[cj] = DOFBoundaryConditions(
                     self.u[cj].femSpace, dofBoundaryConditionsSetterDict[cj], weakDirichletConditions=False)
@@ -1403,6 +1427,9 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["h_w_wave"] = self.h_w_wave
         argsDict["h_beta_wave"] = self.h_beta_wave
         argsDict["wall_dof"] = self.wall_dof
+        argsDict["weak_dof"] = self.weak_dof
+        for name, a in zip(("h", "hu", "hv", "heta", "hw", "hbeta"), self.weak_data):
+            argsDict["weak_%s_dof" % name] = a
         argsDict["porosity_dof"] = self.coefficients.porosity_dof
         argsDict["drag_alpha_dof"] = self.coefficients.drag_alpha_dof
         argsDict["drag_beta_dof"] = self.coefficients.drag_beta_dof
@@ -1712,14 +1739,58 @@ class LevelModel(proteus.Transport.OneLevelTransport):
     def setWallDOFs(self):
         """1 on the DOFs whose rows treat the boundary as a no-flux wall."""
         self.wall_dof = np.zeros(self.u[0].dof.shape, 'd')
+        self.weak_dof = np.zeros(self.u[0].dof.shape, 'd')
+        self.weak_data = [np.zeros(self.u[0].dof.shape, 'd') for _ in range(self.nc)]
+        (self.weak_h_dof, self.weak_hu_dof, self.weak_hv_dof, self.weak_heta_dof, self.weak_hw_dof,
+         self.weak_hbeta_dof) = self.weak_data
+        self.weakDirichletNodes = None
         if not self.coefficients.INTEGRATE_BY_PARTS_WALLS:
+            self.setWeakDOFs()
             return
-        if self.reflectingBoundaryConditions:
+        wall_function = self.coefficients.wall_function
+        if self.reflectingBoundaryConditions or wall_function is not None:
             ebN = self.mesh.exteriorElementBoundariesArray
             nodes = np.unique(self.mesh.elementBoundaryNodesArray[ebN].ravel())
+            if wall_function is not None:
+                X = self.mesh.nodeArray[nodes]
+                nodes = nodes[np.asarray(wall_function([X[:, 0], X[:, 1]]), bool)]
             self.wall_dof[nodes] = 1.0
         else:
             self.wall_dof[self.mesh.nodeMaterialTypes == 99] = 1.0
+        self.setWeakDOFs()
+
+    def setWeakDOFs(self):
+        """Weak Dirichlet rows from the faces a declared setter marks ``weak`` (BoundaryKinds).
+
+        The kernel is edge based and nodal: a weak face is a set of nodes whose boundary flux is taken against the datum as
+        the ghost state of a Rusanov flux (``weakDirichletFluxGN``, all six unknowns given; see SW2DCV.setWeakDOFs). A node
+        on a strong face is not weak, and a weak node is not a wall. The dispersive terms (the relaxation of heta, hw, hbeta
+        are nodal sources) act on a weak row as on any other. All six unknowns must be weak together at a node: a subset
+        leaves the ghost state under-determined and is refused. Nothing is read without a declared setter."""
+        if not self.weakDirichletDeclared:
+            return
+        weak, gOf = BoundaryKinds.weakFaceNodes(self)
+        full = np.nonzero(weak.all(axis=0))[0]
+        nBad = Comm.get().globalSum(int(weak.any(axis=0).sum()) - len(full))
+        if nBad:
+            raise ValueError("GN_SW2DCV: %d boundary nodes are weak in some of the unknowns but not all six (h, hu, hv, heta, hw, "
+                             "hbeta): the ghost state is the datum, declare the faces together" % nBad)
+        if len(full) and not self.coefficients.INTEGRATE_BY_PARTS_WALLS:
+            raise ValueError("GN_SW2DCV: weak Dirichlet faces need INTEGRATE_BY_PARTS_WALLS")
+        self.wall_dof[full] = 0.0
+        self.weak_dof[full] = 1.0
+        self.weakDirichletNodes = dict(full=full, g=gOf)
+        self.updateWeakDirichlet(0.0)
+
+    def updateWeakDirichlet(self, t):
+        """The datum of the weak rows at time t (per step: a boundary state, derived, not solver state)."""
+        w = self.weakDirichletNodes
+        X = self.mesh.nodeArray
+        for n in w['full']:
+            for cj in range(self.nc):
+                self.weak_data[cj][n] = w['g'][cj][int(n)](X[n], t)
+        for pv in getattr(self, 'par_weak', []):
+            pv.scatter_forward_insert()
     #
 
     def initDataStructures(self):
@@ -1885,6 +1956,11 @@ class LevelModel(proteus.Transport.OneLevelTransport):
                                                 n=n, N=N, nghosts=nghosts,
                                                 subdomain2global=subdomain2global)
         self.par_wall_dof.scatter_forward_insert()
+        self.par_weak = []
+        for a in [self.weak_dof] + list(self.weak_data):
+            pv = LAT.ParVec_petsc4py(a, bs=1, n=n, N=N, nghosts=nghosts, subdomain2global=subdomain2global)
+            pv.scatter_forward_insert()
+            self.par_weak.append(pv)
         # size_of_domain, used in the relaxation of the bounds, is the plan area of the whole
         # domain: the sum of the owned elements' areas over the ranks (a subdomain's mesh.volume
         # includes its overlap). Not the trace of the lumped mass matrix: with a canopy the mass

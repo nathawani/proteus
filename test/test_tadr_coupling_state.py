@@ -7,7 +7,8 @@ firstStep is False, so nothing re-seeds it. Measured one output interval after a
   q_v             explicit EV with FCT (STAB 4), whose low-order flux lags against q_v_old
   M_dof, rho_nodal  edge-flux STAB 4: the carried mass and the nodal density the flow model's next preStep takes
   (and Richards' rho_nodal_old, ThetaScheme.state: test_richards_theta_state.py), STAB 4 and 5
-q_rho, nodal_rho and q_porosity_old were measured not to matter and are not carried.
+q_rho and nodal_rho were measured not to matter and are not carried; q_porosity_old (the previous step's porosity, read by
+the first transport residual) did not matter either until the flow model's predictor acted (C14 round 5), and is carried.
 
 This is the round trip, with the carried-mass owners of the edge-flux modes.
 """
@@ -21,7 +22,7 @@ from proteus.kernels import TADR
 def _coefficients(edge_flux=True, compatible=True):
     rng = np.random.RandomState(7)
     c = TADR.Coefficients.__new__(TADR.Coefficients)
-    for name, shape in (("q_v", (6, 4, 2)), ("q_v_old", (6, 4, 2))):
+    for name, shape in (("q_v", (6, 4, 2)), ("q_v_old", (6, 4, 2)), ("q_porosity_old", (6, 4))):
         setattr(c, name, rng.rand(*shape))
     c.model = types.SimpleNamespace(M_dof=rng.rand(9), rho_nodal=rng.rand(9), _use_edge_flux=int(edge_flux),
                                     _M_carried=edge_flux)
@@ -67,12 +68,20 @@ def test_the_state_is_a_copy_and_set_state_writes_in_place():
     assert a.q_v.min() >= 0.0
 
 
-def test_a_scheme_without_a_carried_mass_carries_none():
+def test_a_scheme_without_a_carried_mass_carries_only_the_mass_matrix():
+    """M_dof is state in every scheme (C0 round 21: each FCT stage moves it to M_low, so a retried step starts from the failed
+    attempt's M unless it is put back: 1.8e-12 in u on the tadr deck without the flow model's fluxes); the carried-mass owners
+    (the flag, the nodal density, the carried storage) are the edge-flux and Compatible schemes' only."""
     a = _coefficients(edge_flux=False, compatible=False)
     state = a.state()
-    assert not ({"M_dof", "M_carried", "rho_nodal", "carried_n"} & set(state))
+    assert "M_dof" in state
+    assert not ({"M_carried", "rho_nodal", "carried_n"} & set(state))
     b = _coefficients(edge_flux=False, compatible=False)
+    b.model.M_dof[:] = 0.0
+    rho = b.model.rho_nodal.copy()
     b.set_state(state)
+    np.testing.assert_array_equal(b.model.M_dof, a.model.M_dof)
+    np.testing.assert_array_equal(b.model.rho_nodal, rho)  # not touched
 
 
 def test_an_empty_carriedStorage_is_restored_empty():

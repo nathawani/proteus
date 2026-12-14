@@ -114,6 +114,16 @@ adrh_test(proto_mcorr_solid_test adrh_proto mcorr_solid_test.py)
 # RANS2P (the first vector model: p, u, v; VMS, lagged shock capturing, weak boundary conditions on the exterior faces)
 # against proteus's RANS2P2D kernel, and one Newton step (rans2p_damBreak_he0.05.npz, vof_capture.py model=rans2p)
 adrh_test(proto_rans2p_test adrh_proto rans2p_test.py)
+# RANS2P generated: the flow sub-problem's functor (ASGS, vms.h) against proteus's RANS2P2D kernel on the same fixture, per element, per
+# block and assembled with the engine's faces; the spec's own viscosity law; subgrid lagging (lagged / unlagged Newton convergence)
+adrh_test(gen_vms_test adrh_gen vms_test.py)
+# RANS2P's exterior faces generated: one template over the functor's slots and the spec's boundary words (vms_faces.h) against the
+# hand-written faces and proteus's global arrays on the same fixture, every flag combination, `form`/`penalty` variants, 3D, and what
+# the generator says where it cannot generate them
+adrh_test(gen_faces_test adrh_gen faces_test.py)
+# RDLS and MCorr generated in the real run: engine_level.py's residual and Jacobian calls (the generated rdls_proteus functor + the pin,
+# the generated mcorr functor + its point outputs) against proteus's kernels on the RDLS and MCorr fixtures, and what the engine refuses
+adrh_test(gen_engine_level_test adrh_gen engine_level_test.py)
 if(tests_kokkos)
   # the Kokkos kernels reproduce the host kernels' bits (golden.py's inputs are fixed)
   adrh_test(kokkos_matches_host adrh_proto golden.py against adrh_kokkos)

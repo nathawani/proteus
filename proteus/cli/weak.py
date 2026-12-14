@@ -21,9 +21,20 @@ one line per scalar component, each term in the spec's own notation
 prose that nothing checks; this one is derived, and its digest says from
 what.
 
-The formulations: Galerkin always; SUPG/PSPG (Proteus's residual-based
+The formulations: Galerkin always; SUPG (Proteus's residual-based scalar
+stabilization, one scalar equation with an advection term) and SUPG/PSPG (its residual-based
 velocity-pressure stabilization) where ``ADRProblem.check_stabilization``
-says it would run. An existing ``<stem>.weak.ymf`` is regenerated only if a
+says it would run. The stabilization is written as terms, not prose: each
+weak form carries a ``stabilization`` block (ymf's weak-form schema) with
+the method, Proteus's tau as formulas and constants, the terms it adds to the
+bilinear form, the shock capturing (none) and the lag
+(``ADRProblem.stabilization_record``).
+
+``pro run`` derives the weak form it solves with :func:`derive`, this
+module's function, and records it with every output
+(``transformations.discrete_to_weak``): the same entry, byte for byte, that
+this command writes for the same spec. A weak form the input already has is
+compared with it (:func:`agreement`). An existing ``<stem>.weak.ymf`` is regenerated only if a
 tool wrote it and nobody has edited it since; otherwise ``pro weak`` stops,
 unless told ``--force``.
 """
@@ -36,13 +47,14 @@ from . import add_command, command, json_stdout, load_error, load_errors, missin
 _PRO, _DIS = command("weak"), command("dis")
 
 
-__all__ = ["add_parser", "run", "formulations", "weak_form", "NEEDS"]
+__all__ = ["add_parser", "run", "formulations", "weak_form", "derive", "agreement", "NEEDS"]
 
 NEEDS = ("ymf.symbolic", "ymf.generated", "sympy", "strictyaml")
 
 #: (label, stabilization method as the spec spells it, name to show)
 FORMULATIONS = (
     ("proteus_galerkin", "none", "Galerkin"),
+    ("proteus_supg", "SUPG", "SUPG (Proteus scalar ASGS)"),
     ("proteus_supg_pspg", "SUPG/PSPG", "SUPG/PSPG (Proteus ASGS)"),
 )
 
@@ -80,6 +92,10 @@ def formulations(problem):
     for label, method, name in FORMULATIONS:
         try:
             check_stabilization(problem, method)
+            if method == "SUPG" and not any("advection" in eq for eq in problem["adr"]["equations"]):
+                # offered where it differs from Galerkin: on a purely diffusive problem SUPG's terms vanish on
+                # the elements it can run on (a run that asks for it by name is not refused)
+                raise ValueError("SUPG stabilizes advection, and this problem has none")
             applies, why = True, None
         except ValueError as exc:
             applies, why = False, str(exc)
@@ -116,7 +132,8 @@ def _vector(vec, space):
 
     A common minus sign comes out (``sign`` -1), and a multiple of one
     unknown's gradient is written ``c ∇φ`` rather than its components --
-    ``∇u``, where the components would be ``(∂u/∂x, ∂u/∂y)``. Both forms
+    ``∇u``, where the components would be ``(∂u/∂x, ∂u/∂y)``, and
+    ``∇(u² + 10u)`` for a nonlinear potential. Both forms
     read back as the same vector.
     """
     import sympy
@@ -130,7 +147,7 @@ def _vector(vec, space):
     first = entries[0]
     gradient = None
     for d in first.atoms(D):
-        if d.args[0].is_Symbol and int(d.args[1]) == 0:
+        if not d.args[0].has(D) and int(d.args[1]) == 0:
             c = sympy.simplify(first / d)
             if not c.has(D) and all(
                     sympy.simplify(entries[k] - c * D(d.args[0], k)) == 0
@@ -140,7 +157,8 @@ def _vector(vec, space):
     if gradient is not None:
         c, phi = gradient
         prefix = "" if c == 1 else _paren(c) + " "
-        return sign, "%s∇%s" % (prefix, phi.name)
+        # the unknown, or a nonlinear potential of it: ∇u, ∇(u² + 10u)
+        return sign, "%s∇%s" % (prefix, phi.name if phi.is_Symbol else _paren(phi))
     return sign, to_notation(sympy.Matrix(entries))
 
 
@@ -172,7 +190,9 @@ def _lines(space, residuals, tests):
             lhs.append("∫Ω %s %s dx" % (to_notation(Dt(eq.mass)), w))
         flux = list(eq.advection)
         for phi, tensor in eq.diffusion.items():
-            grad = [D(sympy.Symbol(phi, real=True), k) for k in range(space.dim)]
+            # the potential the tensor acts on: the unknown, or phi(u) (ymf >= the nonlinear potential)
+            potential = getattr(eq, "potential", {}).get(phi, sympy.Symbol(phi, real=True))
+            grad = [D(potential, k) for k in range(space.dim)]
             for j in range(space.dim):
                 flux[j] -= sum(tensor[j, k] * grad[k] for k in range(space.dim))
         parts = [_split(f, space) for f in flux]
@@ -204,7 +224,8 @@ def _spaces(problem, space, galerkin_saddle):
         _, pressure = velocity_pressure(problem)
     except ValueError:
         pressure = None
-    pinned = {e["component"] for e in problem.get("dirichlet") or []}
+    # a weakly imposed value does not constrain the test space (the boundary terms carry it)
+    pinned = {e["component"] for e in problem.get("dirichlet") or [] if e.get("imposed") != "weak"}
     trial, test = [], []
     for name, comps in problem["unknowns"].items():
         power = _SUPERSCRIPT.get(len(comps), "^%d" % len(comps)) if len(comps) > 1 else ""
@@ -217,17 +238,37 @@ def _spaces(problem, space, galerkin_saddle):
     return " × ".join(trial), " × ".join(test)
 
 
+def _dirichlet_text(problem):
+    """How the Dirichlet values enter the weak form: strongly (the test functions vanish where they are given) or
+    weakly (Nitsche: boundary terms that carry the value, so the test space is not constrained)."""
+    weak = [e for e in problem.get("dirichlet") or [] if e.get("imposed") == "weak"]
+    if not weak:
+        return ("Dirichlet values are imposed strongly, so the test functions vanish "
+                "where they are given.")
+    forms = {e.get("form") or "symmetric" for e in weak}
+    penalties = {e.get("penalty") for e in weak}
+    sign = {"symmetric": "+1", "nonsymmetric": "-1", "incomplete": "0"}
+    return ("Dirichlet values are imposed weakly (Nitsche, %s form): the test functions do not vanish "
+            "on the boundary, and the boundary integral carries the value through the consistency term "
+            "-∫∂Ω (a∇φ·n) w ds, the adjoint consistency term ∓∫∂Ω (a∇w·n)(φ - g) ds with sign %s, and the "
+            "penalty %s ∫∂Ω (u - g) w ds, g the given value."
+            % (", ".join(sorted(forms)), ", ".join(sign[f] for f in sorted(forms)),
+               "(%s)/h" % ", ".join(str(p) for p in sorted(penalties)) if None not in penalties
+               else "penalty/h (the constant is the numerical flux's own)"))
+
+
 def weak_form(problem, space, residuals, formulation, versions):
     """The weak form entry for one formulation, as the spec's schema has it."""
     tests = _tests(problem, space)
     bilinear, linear = _lines(space, residuals, tests)
-    supg = formulation["method"] == "SUPG/PSPG"
+    supg = formulation["method"] in ("SUPG", "SUPG/PSPG")
+    pspg = formulation["method"] == "SUPG/PSPG"
     saddle = "q" in tests.values()
+    from proteus.ADRProblem import stabilization_record
+    stabilization = stabilization_record(formulation["method"])
     if supg:
-        bilinear.append("+ Σ_K τ_K ∫K R(v, p)·(ρ (v·∇)w + ∇q) dx, with R the momentum "
-                        "residual and τ_K Proteus's (SubgridError."
-                        "NavierStokesASGS_velocity_pressure)")
-    trial, test = _spaces(problem, space, saddle and not supg)
+        bilinear.append("stabilization: " + " ".join(stabilization["terms"].values()))
+    trial, test = _spaces(problem, space, saddle and not pspg)
     entry = {
         "label": formulation["label"],
         "provenance": "proteus_derived",
@@ -242,21 +283,94 @@ def weak_form(problem, space, residuals, formulation, versions):
         "bilinear": "\n".join(bilinear),
         "linear": "\n".join(linear),
         "boundary_conditions": (
-            "Dirichlet values are imposed strongly, so the test functions vanish "
-            "where they are given. A neumann or robin condition supplies its "
+            _dirichlet_text(problem) +
+            " A neumann or robin condition supplies its "
             "equation's boundary flux (f - a∇φ)·n; elsewhere the flux is the natural "
             "one (zero diffusive flux, outflow advective flux), and on periodic faces "
             "the fluxes cancel."),
         "stabilization_method": formulation["method"],
+        "stabilization": stabilization,
         "notes": ("One line per scalar component: the line for c in bilinear equals "
                   "the line for c in linear, for every test function of c. Written "
                   "by " + _PRO + " from what Proteus solves, not by hand."),
     }
     if saddle:
         entry["inf_sup_stability"] = (
-            "circumvented by PSPG stabilization" if supg else
+            "circumvented by PSPG stabilization" if pspg else
             "requires an inf-sup stable pair, such as Taylor-Hood (P2/P1)")
     return entry
+
+
+def formulation_of(method):
+    """The formulation (``{label, method, name}``) of a stabilization method, as ``pro run`` words it
+    (``none``, ``supg/pspg``); ``pro weak`` words it ``none``, ``SUPG/PSPG``."""
+    method = (method or "none").lower()
+    for label, spelled, name in FORMULATIONS:
+        if spelled.lower() == method:
+            return {"label": label, "method": spelled, "name": name}
+    raise ValueError("no formulation for stabilization %r (have %s)" % (
+        method, ", ".join(spelled for _, spelled, _ in FORMULATIONS)))
+
+
+def derive(doc, problem, stabilization="none", versions=None):
+    """The weak form Proteus solves ``problem`` with under ``stabilization``: the entry ``pro weak`` writes for it.
+
+    ``doc`` is the composed document (or archive) ``problem`` was read from (``ymf.symbolic.adr_problem``); the
+    strong form's residuals are classified from it, as :func:`plan` does. ``pro run`` calls this for every output it
+    makes; it is a function of the spec and the stabilization alone, so the weak form of an output does not depend on
+    its mesh.
+    """
+    from ymf.symbolic import strong_form_equations
+    space, residuals = strong_form_equations(doc)
+    return weak_form(problem, space, residuals, formulation_of(stabilization), versions or _versions())
+
+
+#: the keys of a weak form's ``stabilization`` block that a comparison with an input weak form reads
+_STATED = ("tau", "lagged", "shock_capturing", "tau_formulas", "constants", "terms")
+
+
+def agreement(derived, given):
+    """What an input's weak form states that the weak form Proteus solved does not: ``[]`` when they agree.
+
+    The comparison reads only what the input states in words a program can check: its ``stabilization`` block, key
+    by key (the method, and the tau, constants and terms where it gives them; a map need not name every entry), and its prose
+    ``stabilization_method`` against the method solved. A weak form ``pro weak`` wrote (``provenance:
+    proteus_derived``) is compared whole -- its trial and test spaces, bilinear and linear text, boundary
+    conditions -- since it says exactly what this derivation says. The text of a hand-written weak form is prose for
+    people (``bilinear: m(w,v) + a(u,v)``) and is not compared.
+    """
+    if given is None:
+        return []
+    out = []
+    label = given.get("label", "?")
+    solved = (derived.get("stabilization_method") or "none").strip().lower()
+    stated = (given.get("stabilization_method") or "none").strip().lower()
+    if stated != solved:
+        out.append("weak form %s states stabilization_method %s, and Proteus solved %s" % (
+            label, given.get("stabilization_method"), derived.get("stabilization_method")))
+    block = given.get("stabilization")
+    mine = derived["stabilization"]
+    if block is not None:
+        if str(block.get("method")).lower() != mine["method"].lower():
+            out.append("weak form %s states stabilization method %s, and Proteus solved %s"
+                       % (label, block.get("method"), mine["method"]))
+        for key in _STATED:
+            if key not in block:
+                continue
+            stated, solved_value = block[key], mine.get(key)
+            if isinstance(stated, dict) and isinstance(solved_value, dict):
+                # a map (constants, tau formulas, terms): each entry the input names must be the one solved; it
+                # need not name them all
+                stated = {k: v for k, v in stated.items()}
+                solved_value = {k: solved_value.get(k) for k in stated}
+            if stated != solved_value:
+                out.append("weak form %s states stabilization %s %r, and Proteus solved %r"
+                           % (label, key, stated, solved_value))
+    if given.get("provenance") == "proteus_derived":
+        for key in ("solution_spaces", "bilinear", "linear", "boundary_conditions", "inf_sup_stability"):
+            if given.get(key) != derived.get(key):
+                out.append("weak form %s (written by a tool) differs from what Proteus solved in %s" % (label, key))
+    return out
 
 
 # --- the command -----------------------------------------------------------------

@@ -237,6 +237,14 @@ class TI_base(object):
         """Restore what ``state()`` returned; see the contract there."""
         pass
 
+    def state_spaces(self):
+        """Where the arrays of ``state()`` live, ``{key: space}``, for the keys whose space cannot be read from the
+        array's leading dimension (``proteus.StateRepartition``): ``"S"`` global scalars, ``"E"`` one row per
+        element, ``"X"`` one row per exterior face, ``"D<ci>"`` the dofs of component ci, ``"Qflat"`` an element
+        array flattened to one dimension, ``"U"`` the solver's free unknowns. Nothing by default: the others
+        are inferred."""
+        return {}
+
     def setFromOptions(self,nOptions):
         """
         allow classes to set various numerical parameters
@@ -584,19 +592,58 @@ class FLCBDF(TI_base):
         for ci in range(self.nc): self.flcbdf[('u',ci)].stepTaken(self.transport.u[ci].dof)
     def _flcbdf_key(self,key):
         return "m%d" % key if isinstance(key,int) else "u%d" % key[1]
+    #: ``FLCBDF_lite::packState``: this many scalars, then 12 vectors of the integrator's local length
+    _FLCBDF_SCALARS = 82
+    _FLCBDF_VECTORS = 12
+    #: index of ``neq`` among the scalars: the length the integrator was built with, which depends on the
+    #: partition and which nothing reads after construction. It is not carried (written as 0, and a restored
+    #: state keeps the live integrator's own), so the scalars are the same on every rank and on every partition.
+    _FLCBDF_NEQ = 17
     def state(self):
         """What a hot start needs to continue with the same history, order and
-        step size: each integrator's full state, and the current time and dt."""
+        step size: each integrator's full state, and the current time and dt.
+
+        An integrator is ``flcbdf_<k>_s`` (its 82 scalars: the same on every rank, every decision goes through global
+        reductions) and ``flcbdf_<k>_v0`` .. ``_v11`` (its vectors: the divided-difference history, the predictor,
+        the saved values, at its local length). ``state_spaces()`` says where the vectors live, which is what a
+        hot start on another partition needs to move them."""
         st = {"tLast":float(self.tLast),"dt":float(self.dt)}
+        nS, nV = self._FLCBDF_SCALARS, self._FLCBDF_VECTORS
         for key,f in self.flcbdf.items():
-            st["flcbdf_"+self._flcbdf_key(key)] = f.state()
+            packed = numpy.asarray(f.state())
+            n = (packed.size - nS)//nV
+            name = "flcbdf_"+self._flcbdf_key(key)
+            scalars = packed[:nS].copy()
+            scalars[self._FLCBDF_NEQ] = 0.0
+            st[name+"_s"] = scalars
+            for i in range(nV):
+                st["%s_v%d" % (name, i)] = packed[nS+i*n:nS+(i+1)*n].copy()
         return st
+    def state_spaces(self):
+        """Where each array of ``state()`` lives: the scalars are global, the mass integrators' vectors are
+        flattened ``(nElements, nQuadrature)`` arrays (``Qflat``), the dof integrators' are ``u[ci].dof``."""
+        spaces = {}
+        for key in self.flcbdf:
+            name = "flcbdf_"+self._flcbdf_key(key)
+            spaces[name+"_s"] = "S"
+            for i in range(self._FLCBDF_VECTORS):
+                spaces["%s_v%d" % (name, i)] = "D%d" % key[1] if isinstance(key, tuple) else "Qflat"
+        return spaces
     def set_state(self,st):
         self.tLast = st["tLast"]
         self.dt = st["dt"]
         self.t = self.tLast + self.dt
+        nS, nV = self._FLCBDF_SCALARS, self._FLCBDF_VECTORS
         for key,f in self.flcbdf.items():
-            f.set_state(numpy.ascontiguousarray(st["flcbdf_"+self._flcbdf_key(key)],dtype='d'))
+            name = "flcbdf_"+self._flcbdf_key(key)
+            if name in st:
+                #the packed state of an archive written before the split (same partition only)
+                packed = numpy.array(st[name], dtype='d')
+            else:
+                vectors = [numpy.asarray(st["%s_v%d" % (name, i)], dtype='d').reshape(-1) for i in range(nV)]
+                packed = numpy.concatenate([numpy.asarray(st[name+"_s"], dtype='d').reshape(-1)] + vectors)
+            packed[self._FLCBDF_NEQ] = numpy.asarray(f.state())[self._FLCBDF_NEQ]
+            f.set_state(numpy.ascontiguousarray(packed,dtype='d'))
     def updateStage(self):
         """
         increment stage counters and push necessary information
@@ -1697,6 +1744,9 @@ class VBDF(TI_base):
                 st["m_history_%d_%d" % (n,ci)] = self.m_history[n][ci].copy()
                 st["mt_history_%d_%d" % (n,ci)] = self.mt_history[n][ci].copy()
         return st
+    def state_spaces(self):
+        #the step sizes are the same on every rank; the histories are element quadrature arrays (inferred)
+        return {"dt_history": "S"}
     def set_state(self,st):
         self.nUpdatesTimeHistoryCalled = int(st["nUpdatesTimeHistoryCalled"])
         self.dt_history[:] = st["dt_history"]
@@ -1777,6 +1827,13 @@ class ExplicitRK_base(TI_base):
     """
     def __init__(self,transport,timeOrder=1,nStages=1,runCFL=0.1,usingDTinMass=True):
         TI_base.__init__(self,transport)
+        if not hasattr(transport, "elementResidual"):
+            # the kernel level models (NCLS, VOF, ...) have no element residual array: they evaluate their residual in
+            # the kernel and integrate with their own explicit schemes, which are SSP subclasses (NCLS.RKEV, VOF.RKEV)
+            raise RuntimeError("%s needs a level model that keeps its element residual (proteus.Transport.OneLevelTransport: "
+                               "the discontinuous Galerkin decks), and %s does not; the kernel level models integrate "
+                               "explicitly with their own SSP schemes (proteus.kernels.NCLS.RKEV, VOF.RKEV)"
+                               % (type(self).__name__, type(transport).__name__))
         self.isAdaptive=True
         self.timeOrder  = timeOrder   #order of approximation
         self.nStages= nStages #number of stages total
@@ -2212,6 +2269,31 @@ class ExplicitRK_base(TI_base):
         self.lstage = 0
         self.dtLast = self.dt
     #end updateTimeHistory
+    def state(self):
+        """The state contract (see ``TI_base.state``): slot 0 of the stage values, u^n's mass ``m`` and spatial residual
+        ``res`` at the quadrature points / element dofs, per component. ``updateTimeHistory`` writes them from the last
+        stage of the step just taken; a hot start's spin-up rebuilds them from the restart state, with the residual
+        evaluated at the time the first stage of the next step will use (``t^n + d_0 dt``) instead of ``t^n``, and from
+        the archived dofs. Slots 1..nStages are written by each stage before the next one reads them, ``lstage`` is 0
+        between steps, ``dtLast`` is overwritten by ``updateTimeHistory`` before ``choose_dt`` reads it, and the
+        substeps are regenerated: nothing else carries."""
+        st = {}
+        for term in self.eqTerms:
+            for ci in sorted(self.stageValues[term]):
+                st["%s0_%d" % (term, ci)] = numpy.array(self.stageValues[term][ci][0], copy=True)
+        return st
+
+    def state_spaces(self):
+        return dict((key, "E") for key in self.state())
+
+    def set_state(self, st):
+        for term in self.eqTerms:
+            for ci in sorted(self.stageValues[term]):
+                value = st.get("%s0_%d" % (term, ci))
+                if value is not None and numpy.shape(value) == self.stageValues[term][ci][0].shape:
+                    self.stageValues[term][ci][0][:] = value
+        self.lstage = 0
+
     def setFromOptions(self,nOptions):
         """
         allow classes to set various numerical parameters

@@ -4,6 +4,7 @@ A class hierarchy for methods of controlling the step size
 .. inheritance-diagram:: proteus.StepControl
    :parts: 1
 """
+import numpy
 from .Profiling import logEvent
 from . import Comm
 from .petsc_optional import PETSc
@@ -881,7 +882,51 @@ class FLCBDF_controller_sys(FLCBDF_controller):
             retry = True #used to kick out to system level but now we use this to decide
         return retry
 
-class HeuristicNL_dt_controller(SC_base):
+class _InitialGuessPredictorState(object):
+    """The linear initial-guess predictor of ``HeuristicNL_dt_controller``
+    as a solver-state owner (the state contract, see ``TimeIntegration.TI_base.state``)::
+
+      y^{n+1,p} = y^{n} + (y^{n}-y^{n-1})/(dt^{n})(t - t^{n-1})
+
+    ``saveSolution`` keeps ``y^n`` (``uListSave``) and ``y^{n-1}`` (``unm1ListSave``) and ``updateTimeHistory`` the
+    step size ``dt^n`` and a flag that there is a history. A hot start's spin-up saves the restart state into both
+    slots and clears the flag, so its first step starts Newton from ``y^n`` instead of the extrapolation: another
+    iteration count, another step size (``choose_dt_model`` reads the count), another step sequence. The state is
+    carried for the finest level, as the other solver unknowns are (the coarse levels' history never reaches the
+    solution: ``test_the_coarse_levels_history_does_not_reach_the_solution``); ``un`` is carried too because the archived dofs are
+    not always the last Newton iterate (a flux corrected solution), and what ``setInitialGuess`` extrapolates from is
+    the iterate. Nothing is carried when the predictor is off.
+    """
+
+    def _predictOnThisAttempt(self):
+        """The predictor serves the first attempt of a step and a retry that repeats it (same t, same dt); a retry
+        with another step size starts from y^n (see setInitialGuess)."""
+        attempt = (self.t_model, self.dt_model)
+        repeated = (getattr(self, "_attempted", None) == attempt)
+        self._attempted = attempt
+        return self.solverFailures == 0 or repeated
+
+    def state(self):
+        if not self.useInitialGuessPredictor:
+            return None
+        return {"predictorHistoryIsValid": int(bool(self.predictorHistoryIsValid)),
+                "dt_nm1": float("nan") if self.dt_nm1 is None else float(self.dt_nm1),
+                "un": numpy.array(self.uListSave[-1], copy=True),
+                "unm1": numpy.array(self.unm1ListSave[-1], copy=True)}
+
+    def state_spaces(self):
+        return {"un": "U", "unm1": "U"}
+
+    def set_state(self, state):
+        valid = bool(state["predictorHistoryIsValid"])
+        self.predictorHistoryIsValid = valid
+        self.dt_nm1 = float(state["dt_nm1"]) if valid else None
+        for save, key in ((self.uListSave, "un"), (self.unm1ListSave, "unm1")):
+            if numpy.shape(state.get(key)) == save[-1].shape:
+                save[-1][:] = state[key]
+
+
+class HeuristicNL_dt_controller(_InitialGuessPredictorState, SC_base):
     r"""
     Classical Heuristic step controller that picks time step based on threshholds in nonlinear
     solver iterations::
@@ -904,7 +949,7 @@ class HeuristicNL_dt_controller(SC_base):
      Implementation:
 
      Algorithm:
-      Decide if retryStep_solverFailure should retry predictor as well, right now does not
+      A retry after a solver failure starts from y^n (no predictor), see setInitialGuess
     """
     def __init__(self,model,nOptions):
         import copy
@@ -934,12 +979,20 @@ class HeuristicNL_dt_controller(SC_base):
     def setInitialGuess(self,uList,rList):
         if self.useInitialGuessPredictor and self.predictorHistoryIsValid:
             assert len(self.unm1ListSave) == len(uList) and len(uList) == len(self.uListSave)
+            # A step whose Newton solve failed and is retried with another step size starts from y^n, not from the
+            # extrapolation: the predictor can land Newton in a cycle that a smaller step does not leave (the levee
+            # deck of test/salinity/test_vdft_reproduce_smoke.py cycles between two residual norms at dt = 4e-5 on the
+            # extrapolated guess and converges in 3-4 iterations from y^n). A retry that repeats the step (the same
+            # t and dt: the injected failures of test_kernel_retry_state.py; a real one would fail again) repeats its
+            # guess, so that the retried step is the step without the failure.
+            predict = self._predictOnThisAttempt()
             for m,r,u,un,unm1 in zip(self.model.levelModelList,rList,uList,self.uListSave,self.unm1ListSave):
                 u[:] = un[:]
-                u   -= unm1
-                u   *= (self.t_model-self.t_model_last)/(self.dt_nm1 + 1.0e-16)
-                u   += un
-                m.setFreeDOF(u)
+                if predict:
+                    u   -= unm1
+                    u   *= (self.t_model-self.t_model_last)/(self.dt_nm1 + 1.0e-16)
+                    u   += un
+                m.setUnknowns(u)
                 m.getResidual(u,r)
     def saveSolution(self):
         for u,r,uSave,rSave,unSave in zip(self.model.uList,
@@ -1002,362 +1055,6 @@ class HeuristicNL_dt_controller(SC_base):
             m.timeIntegration.updateTimeHistory(resetFromDOF)
     def errorFailure(self):
         return False
-
-class GustafssonFullNewton_dt_controller(SC_base):
-    r"""
-    Try version of basic Gustafsson and Soederlind 97 time step selection strategy
-      that accounts for nonlinear solver performance assuming a full Newton nonlinear
-      solver
-
-    Also includes error control based on classical "deadbeat" control
-    Right now, decisions based on finest level solve::
-
-      input: dt_prev
-      output: dt
-
-      get time step estimate based on temporal error --> dt_e
-      get convergence rate estimate from nonlinear solver --> a
-      get number of iterations from nonlinear solver --> nnl
-
-      if nonlinear solver converges
-
-         r_a = phi(a_ref/a)
-         r_a = min(r_a_max,max(r_a,r_a_min))
-
-      else
-
-         if a_ref < a    #convergence rate ok but took too many iterations anyway
-           r_a = phi(nnl_ref/nnl)
-         else
-           r_a = phi(a_ref/a)
-         #
-         r_a = min(r_a_max,max(r_a,r_a_min))
-      #
-
-      dt = min(dt_e,r_a dt_prev)
-
-    Here,
-
-     a_ref   -- target convergence rate
-     nnl_ref -- target number of nonlinear iterations
-     r_a_max -- max growth rate
-     r_a_min -- min growth rate
-
-     phi     -- limiter function, defaut is phi(x) = x
-
-    Also includes simple linear predictor for initial guess::
-
-      y^{n+1,p} = y^{n} + (y^{n}-y^{n-1})/(\Delta t^{n})(t - t^{n-1})
-
-    TODO:
-     Implementation:
-      Figure out if need to change initialize_dt_model
-      Incorporate dt from timeIntegrator
-     Algorithm:
-      Decide if retryStep_solverFailure should retry predictor as well, right now does not
-    """
-    def __init__(self,model,nOptions):
-        from .LinearAlgebraTools import WeightedNorm
-        import copy
-        SC_base.__init__(self,model,nOptions)
-        self.nonlinearGrowthRateMax = 2    #r_a_max
-        self.nonlinearGrowthRateMin = 0.5  #r_a_min
-        self.nonlinearConvergenceRate_ref  = 0.2  #alpha_ref
-        self.nonlinearIterations_ref       = 4    #nnl_ref
-        self.useInitialGuessPredictor = False
-        self.predictorHistoryIsValid  = False
-        #error controll stuff
-        self.errorGrowthRateMax = 2    #r_e_max
-        self.errorGrowthRateMin = 0.5  #r_e_min
-        self.errorSafetyFactor  = 0.8  #
-        self.atol_u = nOptions.atol_u  #integration tolerances
-        self.rtol_u = nOptions.rtol_u
-        self.timeEps = 1.0e-12
-        for flag in ['nonlinearGrowthRateMax',
-                     'nonlinearGrowthRateMin',
-                     'nonlinearConvergenceRate_ref',
-                     'nonlinearIterations_ref',
-                     'useInitialGuessPredictor',
-                     'stepExact',
-                     'errorGrowthRateMax',
-                     'errorGrowthRateMin',
-                     'errorSafetyFactor']:
-            if flag in dir(nOptions):
-                val = getattr(nOptions,flag)
-                setattr(self,flag,val)
-        self.dt_nm1 = None
-        self.unm1ListSave = []
-        for mi,u in zip(self.model.levelModelList,self.model.uList):
-            self.unm1ListSave.append(copy.deepcopy(u))
-        #force this
-        nOptions.computeNonlinearSolverRates = True
-        self.useTemporalErrorEstimate = self.model.levelModelList[-1].timeIntegration.isAdaptive
-        self.errorNorm = None
-        if self.useTemporalErrorEstimate and self.model.levelModelList[-1].timeIntegration.error_estimate is not None:
-            self.errorNorm = {}
-            for ci in list(self.model.levelModelList[-1].timeIntegration.error_estimate.keys()):
-                self.errorNorm[ci] = WeightedNorm(self.model.levelModelList[-1].timeIntegration.error_estimate[ci].shape,
-                                                  self.atol_u[ci],self.rtol_u[ci])
-
-        #if using weighted norms
-        self.timeErrorTolerance = 1.0
-        #how to pick initial time step
-        #can use norm of mt or cfl or something else
-        self.use_cfl_for_initial_dt = True
-        self.cfl_for_initial_dt = 0.001
-    def setInitialGuess(self,uList,rList):
-        """
-        for now ignore time integrations predictor since that is for m and not u by default ...
-
-        TODO:
-           Need a good place to trigger predictor calculation in timeIntegration
-        """
-        #this would set m^{n+1,p} maybe u^{n+1,p}?
-        for m in self.model.levelModelList:
-            m.timeIntegration.setInitialGuess()
-        #This sets the predictor for the solution, could overwrite u^{n+1,p} if done
-        #in timeIntegration, will effect nonlinear solve
-        if self.useInitialGuessPredictor and self.predictorHistoryIsValid:
-            assert len(self.unm1ListSave) == len(uList) and len(uList) == len(self.uListSave)
-            for m,r,u,un,unm1 in zip(self.model.levelModelList,rList,uList,self.uListSave,self.unm1ListSave):
-                u[:] = un[:]
-                u   -= unm1
-                u   *= (self.t_model-self.t_model_last)/(self.dt_nm1 + 1.0e-16)
-                u   += un
-                m.setFreeDOF(u)
-                m.getResidual(u,r)
-    def saveSolution(self):
-        for u,r,uSave,rSave,unSave in zip(self.model.uList,
-                                          self.model.rList,
-                                          self.uListSave,
-                                          self.rListSave,
-                                          self.unm1ListSave):
-            unSave[:] = uSave
-            uSave[:]=u
-            rSave[:]=r
-
-
-    def retryStep_solverFailure(self):
-        """
-        nonlinear solver failure
-        TODO:
-           make sure predictor gets called again after this to get error
-           estimate correct for next solve
-        """
-        self.solverFailures += 1
-        retry = False
-        if self.solverFailures < self.maxSolverFailures:
-            self.resetSolution()
-            self.dt_model = self.choose_dt_solverFailure(self.dt_model)
-            if self.dt_model > self.t_model_last*1.0e-8:
-                self.set_dt_allLevels()
-                self.setSubsteps([self.t_model])
-                retry = True
-                #mwf this has got to go somewhere else
-                #for m in self.model.levelModelList:
-                #    m.timeIntegration.setInitialGuess()
-            else:
-                logEvent("Time step reduced to machine precision",level=1)
-                self.writeSolverStatisticsForStep()
-        else:
-            self.writeSolverStatisticsForStep()
-        return retry
-    def choose_dt_solverFailure(self,dt):
-        alpha = self.model.solver.solverList[-1].gustafsson_alpha
-        nnl   = self.model.solver.solverList[-1].its
-        alpha_ref = self.nonlinearConvergenceRate_ref
-        nnl_ref   = float(self.nonlinearIterations_ref)
-        r_a   = 1.0
-        if alpha_ref > alpha:
-            assert nnl > 0.0
-            r_a = self.phi(nnl_ref/nnl)
-        else:
-            assert alpha > 0.0
-            r_a = self.phi(alpha_ref/alpha)
-        r = min(self.nonlinearGrowthRateMax,max(self.nonlinearGrowthRateMin,r_a))
-        dtout = dt*r
-        #mwf debug
-        if r >= 1.0:
-            pass #the assert below reports it
-        assert r < 1.0, "Gustaffson solver failure r= %s should have r decrease dt_in= %s alpha=%s alpha_ref=%s nnl=%s nnl_ref=%s r_a=%s, dtout=%s " % (r,dt,alpha,alpha_ref,nnl,nnl_ref,r_a,dtout)
-        logEvent("Gustafsson solver failure dt_in= %s alpha=%s alpha_ref=%s nnl=%s nnl_ref=%s r_a=%s, dtout=%s " % (dt,alpha,alpha_ref,nnl,nnl_ref,r_a,dtout),level=1)
-        return dtout
-    def choose_dt_solverSuccess(self,dt):
-        alpha = self.model.solver.solverList[-1].gustafsson_alpha
-        nnl   = self.model.solver.solverList[-1].its
-        alpha_ref = self.nonlinearConvergenceRate_ref
-        nnl_ref   = float(self.nonlinearIterations_ref)
-        assert alpha >= 0.0 or nnl == 1, "invalid alpha = %s nnl = %d " % (alpha,nnl)
-        if alpha <= 0.0:
-            r_a = self.nonlinearGrowthRateMax #could use nnl here
-        else:
-            r_a = self.phi(alpha_ref/alpha)
-        r = min(self.nonlinearGrowthRateMax,max(self.nonlinearGrowthRateMin,r_a))
-        dtout = dt*r
-        logEvent("Gustafsson solver success dt_in= %s alpha=%s alpha_ref=%s nnl=%s nnl_ref=%s r_a=%s, dtout=%s " % (dt,alpha,alpha_ref,nnl,nnl_ref,r_a,dtout),level=1)
-        return dtout
-
-    def retryStep_errorFailure(self):
-        """
-        figure out where to make sure that predictor gets called by timeIntegration to setup error estimates
-        """
-        self.errorFailures += 1
-        retry = False
-        if self.errorFailures < self.maxErrorFailures:
-            self.resetSolution()
-            #find min (over levels) time step for error considerations
-            dt_e = self.choose_dt_fromError(self.dt_model)
-            dt_a = self.choose_dt_solverSuccess(self.dt_model)
-            if self.useTemporalErrorEstimate:
-                self.dt_model = min(dt_e,dt_a)
-            else:
-                self.dt_model = dt_a
-            if self.dt_model > self.t_model_last*1.0e-8:
-                self.set_dt_allLevels()
-                self.setSubsteps([self.t_model])
-                #mwf this has got to go somewhere else
-                #for m in self.model.levelModelList:
-                #    m.timeIntegration.setInitialGuess()
-
-                logEvent("Gustafsson error failure dt_e= %s dt_a=%s dt_model=%s" % (dt_e,dt_a,self.dt_model),level=1)
-                retry = True
-            else:
-                logEvent("Time step reduced to machine precision",level=1)
-                self.writeSolverStatisticsForStep()
-
-        else:
-            self.writeSolverStatisticsForStep()
-
-        return retry
-    def estimateError(self):
-        #mwf debug
-        #import pdb
-        #pdb.set_trace()
-        #put call for time integrator's estimate error directly?
-        mFine = self.model.levelModelList[-1]
-        if (not mFine.timeIntegration.provides_dt_estimate and
-            mFine.timeIntegration.error_estimate is not None and
-            self.useTemporalErrorEstimate):
-            error = mFine.timeIntegration.error_estimate
-            localError = {}
-            for ci in list(error.keys()):
-                localError[ci] = self.errorNorm[ci].norm(error[ci],2)
-            self.errorEstimate = max(localError.values())
-        else:
-            self.errorEstimate = None
-        logEvent("Gustafsson estimateError t=%s dt=%s error= %s" % (self.t_model,self.dt_model,self.errorEstimate))
-
-    def choose_dt_fromError(self,dtIn):
-        """
-        pick dt based on error considerations, assumes error is already calculated
-        """
-        for m in self.model.levelModelList:
-            m.timeIntegration.choose_dt()
-        mFine = self.model.levelModelList[-1]
-
-        if (not mFine.timeIntegration.provides_dt_estimate and
-            mFine.timeIntegration.error_estimate is not None):
-            ordInv = 1.0/(mFine.timeIntegration.timeOrder+1.)
-            minErr = max(self.errorEstimate,self.timeEps)
-            r  = self.errorSafetyFactor*(self.timeErrorTolerance/minErr)**ordInv
-            r_e = min(self.errorGrowthRateMax,max(self.errorGrowthRateMin,r))
-            dt_e = r_e*dtIn
-            logEvent("Gustafsson choose_dt_fromError self t=%s dt=%s error= %s minErr= %s r_e=%s r= %s" % (self.t_model,self.dt_model,
-                                                                                                      self.errorEstimate,
-                                                                                                      minErr,
-                                                                                                      r_e,r))
-            return dt_e
-        else:
-            assert mFine.timeIntegration.provides_dt_estimate
-            return mFine.timeIntegration.dt
-    def initialize_dt_model(self,t0,tOut):
-        """
-        TODO: Figure out good strategy for picking initial dt since we don't necessarily want
-         time integration to be responsible for this right now
-        """
-        self.saveSolution()
-        self.t_model_last=t0
-        for m in self.model.levelModelList:
-            m.timeIntegration.initialize_dt(t0,tOut,m.q)
-        if self.use_cfl_for_initial_dt:
-            maxCFL = 1.0e-6
-            for ci in range(m.nc):
-                if ('cfl',ci) in m.q:
-                    maxCFL=max(maxCFL,globalMax(m.q[('cfl',ci)].max()))
-                    #mwf debug
-                    logEvent("Gustafsson cfl initial step ci = %s maxCFL= %s " % (ci,maxCFL))
-            self.dt_model = min(self.cfl_for_initial_dt/maxCFL,m.timeIntegration.dt)
-        else:
-            self.dt_model = m.timeIntegration.dt
-        #put safety factor in as in FLCBDF?
-        self.dt_model = min(self.dt_model,1.0e-3*(tOut-t0))
-        self.set_dt_allLevels()
-        self.setSubsteps([self.t_model])
-        logEvent("Gustafsson Initializing time step on model %s to dt = %12.5e t_model_last= %s" % (self.model.name,
-                                                                                               self.dt_model,
-                                                                                               self.t_model_last),
-            level=1)
-    def choose_dt_model(self):
-        """
-        choose dt after successful step
-        use finest level to pick for now
-
-        assumes estimateError already called in errorFailure
-        """
-        #find min (over levels) time step for error considerations
-        dt_e = self.choose_dt_fromError(self.dt_model)
-        dt_a = self.choose_dt_solverSuccess(self.dt_model)
-        if self.useTemporalErrorEstimate:
-            self.dt_model = min(dt_e,dt_a)
-        else:
-            self.dt_model = dt_a
-        self.set_dt_allLevels()
-        self.setSubsteps([self.t_model])
-        logEvent("Gustafsson choose_dt_model dt_e= %s dt_a=%s t_model_last= %s dt_model=%s t_model= %s" % (dt_e,dt_a,self.t_model_last,self.dt_model,self.t_model),level=1)
-    def updateTimeHistory(self,resetFromDOF=False):
-        logEvent("Gustafsson updateTimeHistory t_model_last= %s dt_model=%s t_model=%s" % (self.t_model_last,self.dt_model,self.t_model),level=1)
-        self.writeSolverStatisticsForStep()
-        self.solverFailures=0
-        self.errorFailures=0
-        self.saveSolution()
-        self.predictorHistoryIsValid = True
-        self.dt_nm1 = self.dt_model
-        self.t_model_last = self.t_model
-        for m in self.model.levelModelList:
-            m.updateTimeHistory(resetFromDOF)
-            m.timeIntegration.updateTimeHistory(resetFromDOF)
-        #this needs to be more general to allow not just setting based on m
-        if self.errorNorm is not None:
-            for ci in range(self.model.levelModelList[-1].nc):
-                if ('m',ci) in self.model.levelModelList[-1].q:
-                    self.errorNorm[ci].setWeight(self.model.levelModelList[-1].q[('m',ci)])
-    def errorFailure(self):
-        #figure out how to pick error estimates, just try fine for now
-        mFine = self.model.levelModelList[-1]
-        #need to go through all the levels
-        timeIntegratorOk = mFine.timeIntegration.lastStepErrorOk()
-        self.estimateError()
-        if mFine.timeIntegration.provides_dt_estimate:
-            return not timeIntegratorOk
-        return self.errorEstimate >= self.timeErrorTolerance
-    def phi(self,x):
-        return float(x)
-    def set_dt_allLevels(self):
-        self.t_model = self.t_model_last + self.dt_model
-        for m in self.model.levelModelList:
-            m.timeIntegration.set_dt(self.dt_model)
-
-    def stepExact_model(self,tOut):
-        if self.t_model > tOut - tOut*1.0e-8:
-            logEvent("StepControl Gustafsson stepExact t_model= %s tOut= %s t_model_last= %s dt_model= %s setting to %s " % (self.t_model,tOut,self.t_model_last,
-                                                                                                                  self.dt_model,tOut-self.t_model_last),1)
-            self.dt_model = tOut - self.t_model_last
-            self.set_dt_allLevels()
-            #self.substeps = [self.t_model]
-            self.setSubsteps([self.t_model])
-
-
-# From the 2012 gwvd decks (erdc/proteus-gwvd@14961d2 src/Gwvd_consolidated_classes.py), moved here from proteus/gwvd.
 
 class Fixed_dt_controller_systemit(Min_dt_controller):
     """Fixed model step dt = nOptions.DT, for the iterated (ISO) coupling of flow and transport."""

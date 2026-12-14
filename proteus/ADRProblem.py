@@ -32,6 +32,7 @@ from proteus import (FemTools, LinearAlgebraTools, LinearSolvers, MeshTools,
                      NonlinearSolvers, NumericalFlux, Quadrature, StepControl,
                      TimeIntegration, defaults)
 from proteus.TransportCoefficients import TC_base
+from proteus import SubgridError, csubgridError
 from proteus.csparsity import CSR_INDEX_DTYPE
 
 __all__ = ["ADRCoefficients", "physics", "numerics", "run", "emit_pn", "describe",
@@ -88,6 +89,7 @@ class ADRCoefficients(TC_base):
         mass, advection, diffusion, potential, reaction, hamiltonian = {}, {}, {}, {}, {}, {}
         sdInfo = {}
         self._terms = []   # (key, compiled code, slice, source) to fill on evaluate
+        self._potentials = {}   # component -> phi's code, None for the component itself
         for i, eq in enumerate(adr["equations"]):
             def flags(block, constant_key=i):
                 # ymf says how a coefficient depends on each unknown, and
@@ -117,7 +119,7 @@ class ADRCoefficients(TC_base):
                     # Proteus's diffusion flags are 'constant' or 'nonlinear'
                     diffusion[i][ck] = ({index[c]: 'nonlinear' for c in b["depends_on"]}
                                         or {ck: 'constant'})
-                    potential[ck] = {ck: 'u'}
+                    self._potential(potential, ck, b.get("potential"), phi, i)
                     sdInfo[(i, ck)] = (numpy.array(b["rowptr"], CSR_INDEX_DTYPE),
                                        numpy.array(b["colind"], CSR_INDEX_DTYPE))
                     for n, code in enumerate(b["a"]):
@@ -149,6 +151,28 @@ class ADRCoefficients(TC_base):
             stem = names[vectors[0]][:-2]
             self.vectorComponents = [index["%s_%d" % (stem, k)] for k in range(self.nd)]
             self.vectorName = stem
+
+    def _potential(self, potential, ck, block, name, i):
+        """Component ``ck``'s potential: the unknown itself (Proteus's ``'u'``), or ``block``'s phi(u).
+
+        Proteus holds one potential per component, evaluated once and shared by every equation that diffuses it, so
+        two equations that give the same component different potentials are refused.
+        """
+        if block is None:
+            flags, code = {ck: 'u'}, None
+        else:
+            if set(block["depends_on"]) != {name}:
+                raise ValueError("the potential of %s depends on %s; Proteus's phi_k is a function of u_k alone"
+                                 % (name, ", ".join(sorted(block["depends_on"])) or "nothing"))
+            flags, code = {ck: 'nonlinear'}, block["phi"]
+        if ck in potential and self._potentials.get(ck) != code:
+            raise ValueError("equation %d gives %s the potential %s, another equation %s; Proteus has one potential "
+                             "per component" % (i, name, code or name, self._potentials.get(ck) or name))
+        potential[ck] = flags
+        self._potentials[ck] = code
+        if code is not None and not any(key == ('phi', ck) for key, _, _, _ in self._terms):
+            self._add(('phi', ck), code)
+            self._add(('dphi', ck, ck), block["dphi"][name])
 
     def _add(self, key, code, last=None):
         self._terms.append((key, _compile(code), last, code))
@@ -192,22 +216,39 @@ def _selector(entry):
     A region found by position carries ``where``, boolean code over the
     point (None: the whole boundary); a region found by the mesh's boundary
     tags carries ``flags`` instead, and no ``where``, and claims the points
-    whose boundary flag is one of them.
+    whose boundary flag is one of them. Within its region a condition holds
+    where its ``part`` (boolean code) does, or, with none, where none of the
+    parts in its ``excluding`` do (ymf's "applies each entry as written"):
+    the parts other conditions on the same variable claim.
     """
     if "flags" in entry:
         flags = frozenset(int(f) for f in entry["flags"])
-        return lambda ns, flag: flag in flags
-    if entry["where"] is None:
-        return lambda ns, flag: True
-    code = _compile(entry["where"])
-    return lambda ns, flag: bool(eval(code, _GLOBALS, ns))
+        region = lambda ns, flag: flag in flags
+    elif entry["where"] is None:
+        region = lambda ns, flag: True
+    else:
+        code = _compile(entry["where"])
+        region = lambda ns, flag: bool(eval(code, _GLOBALS, ns))
+    if entry.get("part") is not None:
+        part = _compile(entry["part"])
+        return lambda ns, flag: region(ns, flag) and bool(eval(part, _GLOBALS, ns))
+    if entry.get("excluding"):
+        carved = [_compile(c) for c in entry["excluding"]]
+        return lambda ns, flag: region(ns, flag) and not any(bool(eval(c, _GLOBALS, ns)) for c in carved)
+    return region
 
 
 def _test_text(entry):
     """The same test as Python source, for :func:`emit_pn`'s files."""
     if "flags" in entry:
-        return "flag in %r" % (sorted(int(f) for f in entry["flags"]),)
-    return "True" if entry["where"] is None else entry["where"]
+        text = "flag in %r" % (sorted(int(f) for f in entry["flags"]),)
+    else:
+        text = "True" if entry["where"] is None else entry["where"]
+    if entry.get("part") is not None:
+        text = "(%s) and %s" % (text, entry["part"])
+    elif entry.get("excluding"):
+        text = "(%s) and not (%s)" % (text, " or ".join(entry["excluding"]))
+    return text
 
 
 def _dirichlet(entries, dim, tol):
@@ -497,7 +538,130 @@ def reorder(problem, first):
 
 
 #: weak-form stabilization methods numerics() can install
-STABILIZATIONS = ("none", "supg/pspg")
+STABILIZATIONS = ("none", "supg", "supg/pspg")
+
+#: The scalar SUPG that "supg" installs (``SubgridError.AdvectionDiffusionReaction_ASGS``): ``lag`` is the argument
+#: numerics() gives the class (its tau is then the previous time level's, the advective velocity included);
+#: ``CI`` is the constant of ``calculateSubgridError_ADR_generic_tau`` (and its ``_sd`` twin: 36 squared) that scales the
+#: diffusive term of its tau. test_adr_problem checks the formula of :func:`stabilization_record` against that kernel.
+SUPG = {"lag": False, "CI": 36.0 * 36.0}
+
+#: The velocity-pressure ASGS that "supg/pspg" installs (``SubgridError.NavierStokesASGS_velocity_pressure`` with
+#: ``oldTau=False``: the metric tau), as the numbers its tau is made of: ``lag`` is the argument numerics() gives the
+#: class; ``Ct`` and ``Cd`` weigh the time derivative and the diffusion in tau (the values of the generator's ASGS
+#: template, ``experimental/adrh/vms.h``, and of RANS2P's ``Ct_sge``, ``Cd_sge``: ``SubgridError.METRIC_TAU``);
+#: ``epsilon`` is the factor in the pressure tau (the porosity: 1 here). test_weak_stabilization_terms checks the
+#: formulas of :func:`stabilization_record` against the class's tau at quadrature points.
+ASGS = dict(SubgridError.METRIC_TAU, lag=False)
+
+
+def stabilization_record(stabilization):
+    """What a weak form states of the stabilization ``numerics()`` installs: plain data, in ymf's weak-form
+    ``stabilization`` words (ymf.stabilization.weak_check).
+
+    ``none`` is the Galerkin form, with no shock capturing either (Proteus installs none here). ``supg/pspg`` is the
+    residual-based velocity-pressure method: the momentum residual ``R_m`` tested with the adjoint of the momentum
+    operator, ``ρ (v·∇)w + μ Δw``, and with ``∇q`` (the streamline-upwind and pressure-stabilizing terms) through
+    ``τ_v``, and the continuity residual ``∇·v`` tested with ``∇·w`` (the grad-div term) through ``τ_p``. The adjoint
+    is that of the *conservative* flux ``ρ v⊗v`` (``Transport``'s ``Lstar*w`` is ``(∂f/∂u)ᵀ ∇w``), so it has one term
+    more than the convective form's ``ρ (v·∇)w``: the transposed one, ``ρ v·((∇w) R_m)``, from ``ρ v (∇·δv)`` in the
+    linearization (C51 round 4: the recorded form without it differed from the kernel by 0.175 at a quadrature point and
+    from dolfinx's by 3.2 / 1.2 / 0.2 % in v_0 and 15 / 14 / 13 % in p at 32 / 64 / 128 cells; with it the L2 errors agree
+    to 4 digits; test_weak_stabilization_terms checks the terms at every quadrature point). Both
+    taus are the metric forms of ``SubgridError.metric_asgs_taus`` (the generator's template's: ``G = J⁻ᵀ J⁻¹``, ``ASGS``'s
+    constants); the lag is ``numerics()``'s ``lag=False``.
+    """
+    stabilization = (stabilization or "none").lower()
+    if stabilization == "none":
+        return {"method": "none", "shock_capturing": "none"}
+    if stabilization == "supg":
+        return _supg_record()
+    if stabilization != "supg/pspg":
+        raise ValueError("stabilization %r is not wired up (have %s)" % (stabilization, ", ".join(STABILIZATIONS)))
+    return {
+        "method": "ASGS", "tau": "metric", "lagged": ASGS["lag"], "shock_capturing": "none",
+        "tau_formulas": {"tau_v": "1/sqrt(Ct A0**2 + vGv + 1e-12 + Cd mu**2 GdG)",
+                         "tau_p": "1/(epsilon trG tau_v)"},
+        "constants": {"Ct": ASGS["Ct"], "Cd": ASGS["Cd"], "epsilon": ASGS["epsilon"]},
+        "symbols": {
+            "a": "ρ v, ρ the mass coefficient of the momentum equations (dm), v the velocity at the current iterate "
+                 "(the stabilization is not lagged)",
+            "A0": "the time derivative of the momentum equations' mass coefficient, dm_t (ρ/Δt in backward Euler, 0 in "
+                  "a steady solve)",
+            "vGv": "aᵀ G a, G the element metric (G = J⁻ᵀ J⁻¹ of the reference map)",
+            "GdG": "G:G, the sum of the squared entries of G", "trG": "tr(G)",
+            "mu": "ν, the smallest diagonal entry of the momentum equations' diffusion tensor",
+            "epsilon": "the factor of the pressure tau (the porosity: 1)",
+            "R_m": "the strong momentum residual of the conservative flux, ρ ((v·∇)v + v ∇·v) + ∇p − μ Δv "
+                   "(second derivatives of v included)",
+            "Δw": "the Laplacian of w, from its Hessian; gradients of μ are not included",
+            "(∇w) R_m": "the vector with components Σ_j (∂w_i/∂x_j) R_m,j: ρ v·((∇w) R_m) = ρ v_i R_m,j ∂_j w_i, the "
+                        "term of the adjoint of the conservative flux that ρ (v·∇)w lacks",
+        },
+        "terms": {"momentum": "+ Σ_K ∫K τ_v R_m·(ρ (v·∇)w + μ Δw + ∇q) dx + Σ_K ∫K τ_v ρ v·((∇w) R_m) dx",
+                  "pressure": "+ Σ_K ∫K τ_p (∇·v) (∇·w) dx"},
+    }
+
+
+def _supg_record():
+    """The stabilization block of ``supg``: the scalar residual-based method, with the metric tau of the kernel.
+
+    ``R`` is the equation's strong residual ``∂m/∂t + ∇·(f - a∇φ) + r`` (the second derivatives of u included) at
+    the current iterate; it is tested with the adjoint of the operator Proteus assembles, which has no time term (the
+    sub-scales are not tracked): ``a·∇w`` for the advection, ``∇·(A∇w)`` for the diffusion (from the Hessian of w)
+    and ``-r' w`` for the reaction, and weighted by the metric tau
+    ``τ = (v_τᵀ G v_τ + CI ν² G:G + 4 r'² + 4 m_t'² + ε)^(-1/2)``, whose advective velocity ``v_τ = f' - a'∇φ`` is the
+    present one or, when ``lag`` is set, the one of the previous time level (the meaning of ``lagged``: ymf's
+    problem-specification.md; the residual and the adjoint keep the present velocity either way).
+    """
+    return {
+        "method": "SUPG", "tau": "metric", "lagged": SUPG["lag"], "shock_capturing": "none",
+        "tau_formulas": {"tau": "1/sqrt(vGv + CI nu**2 GdG + 4 R0**2 + 4 A0**2 + 1e-8)"},
+        "constants": {"CI": SUPG["CI"]},
+        "symbols": {
+            "v": "the advective velocity f' - a'∇φ (f' the derivative of the advective flux with respect to u, a' "
+                 "that of the diffusion tensor) at the current iterate: the adjoint terms use it",
+            "v_τ": "the advective velocity of τ: the current iterate's, or the previous time level's when lagged is "
+                   "true (τ is then frozen within the step's nonlinear iterations; R, the adjoint terms and the "
+                   "other arguments of τ keep the current iterate)",
+            "vGv": "v_τᵀ G v_τ, G the element metric (G = J⁻ᵀ J⁻¹ of the reference map)",
+            "GdG": "G:G, the sum of the squared entries of G",
+            "nu": "the largest diagonal entry of the diffusion tensor a, times dφ/du",
+            "R0": "r', the derivative of the reaction r with respect to u",
+            "A0": "m_t', the derivative of the time derivative of the mass m with respect to u (m'/Δt in backward "
+                  "Euler, 0 in a steady solve)",
+            "R": "the strong residual ∂m/∂t + ∇·(f - a∇φ) + r at the current iterate",
+            "A": "the diffusion tensor (∇·(A∇w) uses the Hessian of w; gradients of A are not included)",
+        },
+        "terms": {"supg": "+ Σ_K ∫K τ R (v·∇w + ∇·(A∇w) - r' w) dx"},
+    }
+
+
+def check_problem(problem, stabilization):
+    """``problem`` if Proteus can install ``stabilization`` for it (see :func:`check_stabilization`)."""
+    check_stabilization(problem, stabilization)
+    return problem
+
+
+def with_supg_blocks(problem):
+    """The problem with the zero coefficient blocks the scalar SUPG's tau reads: mass, advection and reaction.
+
+    ``AdvectionDiffusionReaction_ASGS`` takes ``dm_t``, ``df`` and ``dr`` of every equation, so an equation that
+    lacks a term gets that term zero: a block that adds nothing to the residual or the Jacobian.
+    """
+    import copy
+    adr = problem["adr"]
+    eq = adr["equations"][0]
+    zero = {"mass": {"m": "0.0", "dm": {}, "depends_on": {}},
+            "advection": {"f": ["0.0"] * adr["dim"], "df": {}, "depends_on": {}},
+            "reaction": {"r": "0.0", "dr": {}, "depends_on": {}}}
+    missing = [k for k in zero if k not in eq]
+    if not missing:
+        return problem
+    problem = copy.deepcopy(problem)
+    for k in missing:
+        problem["adr"]["equations"][0][k] = zero[k]
+    return problem
 
 
 def velocity_pressure(problem):
@@ -520,6 +684,17 @@ def check_stabilization(problem, stabilization):
     if stabilization not in STABILIZATIONS:
         raise ValueError("stabilization %r is not wired up (have %s)"
                          % (stabilization, ", ".join(STABILIZATIONS)))
+    if stabilization == "supg":
+        adr = problem["adr"]
+        if len(adr["components"]) != 1:
+            raise ValueError("SUPG is wired for one scalar equation, not %d unknowns (%s); a velocity-pressure "
+                             "system takes SUPG/PSPG" % (len(adr["components"]), ", ".join(adr["components"])))
+        eq = adr["equations"][0]
+        if "hamiltonian" in eq:
+            raise ValueError("SUPG does not take a hamiltonian term: Proteus's adjoint of it is not wired up here")
+        if "diffusion" not in eq:
+            raise ValueError("SUPG needs the equation's diffusion term (its tau reads the diffusion tensor); "
+                             "a purely hyperbolic equation is not wired up")
     if stabilization == "supg/pspg":
         velocity, _ = velocity_pressure(problem)
         # The stabilization reads the density from the momentum equations'
@@ -542,6 +717,12 @@ NULL_SPACE_SOLVER = {"ksp_type": "gmres", "pc_type": "lu",
 #: a direct solve through PETSc: LU by MUMPS, applied once
 MUMPS_SOLVER = {"ksp_type": "preonly", "pc_type": "lu",
                 "pc_factor_mat_solver_type": "mumps"}
+
+#: the Krylov solve of ``linear_solver: petsc`` on a SUPG/PSPG system when the spec gives no ``petsc_options``. PETSc's own
+#: defaults (GMRES(30) with ILU(0)) stall on the equal-order velocity-pressure matrix once the mesh is fine enough:
+#: Kovasznay flow, P1/P1, 256x256, 1000 iterations without reducing the residual (C51 r3); ILU(2) with GMRES(200) reaches
+#: the direct solve's answer at 256 and 512 (ILU(1) with the default restart only at 256). A spec's ``petsc_options`` win.
+PSPG_ITERATIVE = {"ksp_type": "gmres", "ksp_gmres_restart": "200", "pc_type": "ilu", "pc_factor_levels": "2"}
 
 #: the spec's ``linear_solver`` values Proteus has a solver for (see
 #: :func:`linear_solver_choice`); ``umfpack`` is the schema's fourth, and has none
@@ -660,11 +841,87 @@ def keeps_dirichlet_dofs(n, spaces):
     """Whether strong Dirichlet DOFs stay in the system, rows replaced by u = g.
 
     The layout :class:`LinearSolvers.KSP_petsc4py` expects, so it follows
-    the linear solver. DG spaces impose Dirichlet data weakly, through their
-    numerical flux, and have no such DOFs.
+    the linear solver. DG spaces and a spec's weak Dirichlet conditions
+    (:func:`weak_dirichlet`) impose the data weakly, through the numerical
+    flux, and have no such DOFs.
     """
     return (n.levelLinearSolver is LinearSolvers.KSP_petsc4py
-            and not any(f == "DG" for f, _ in spaces.values()))
+            and not any(f == "DG" for f, _ in spaces.values())
+            and getattr(n, "weakDirichlet", None) is None)
+
+
+#: the sign of the boundary adjoint term of each form of a weak Dirichlet condition (Nitsche):
+#: SIPG symmetric, NIPG nonsymmetric, IIPG none
+WEAK_FORMS = {"symmetric": 1.0, "nonsymmetric": -1.0, "incomplete": 0.0}
+
+
+def weak_dirichlet(problem, spaces=None):
+    """How the problem's Dirichlet conditions are imposed weakly, or None when they are strong.
+
+    ``{"form": symmetric | nonsymmetric | incomplete, "penalty": float or None}``: the spec's ``form`` and
+    ``penalty`` (the constant in ``penalty / h``) of a condition imposed weakly. A numerical flux applies
+    one form and one penalty to every Dirichlet face of the system, so the conditions must agree: strong and
+    weak ones together, or two penalties, are refused here, by name. An unstated form is ``symmetric`` (the
+    exterior SIPG flux 1.x uses) and an unstated penalty the flux's own (2.0, scaled by the polynomial degree
+    above 2: ``NF_base.penaltyOrderFactor``); :func:`describe` records both as solved. With ``spaces``, a DG
+    space is refused: its numerical flux imposes Dirichlet data weakly already, with its own penalty and form,
+    and a spec's are not carried to it.
+    """
+    entries = problem.get("dirichlet") or []
+    weak = [e for e in entries if e.get("imposed") == "weak"]
+    if not weak:
+        return None
+    if spaces is not None and any(f == "DG" for f, _ in spaces.values()):
+        raise ValueError("Dirichlet conditions imposed weakly with a DG space: the DG numerical flux imposes "
+                         "Dirichlet data weakly already, and a spec's form and penalty are not carried to it")
+    if len(weak) != len(entries):
+        raise ValueError(
+            "Dirichlet conditions imposed weakly (on %s) and strongly (on %s) in one system: the numerical flux "
+            "applies one kind to every Dirichlet face, so give them all one imposed:"
+            % (", ".join(sorted({e["region"] for e in weak})),
+               ", ".join(sorted({e["region"] for e in entries if e.get("imposed") != "weak"}))))
+    if problem.get("robin") or problem.get("periodic"):
+        raise ValueError("a weakly imposed Dirichlet condition with Robin or periodic conditions in one system is "
+                         "not built (their numerical flux rests on the strong one)")
+    kinds = {(e.get("form"), e.get("penalty")) for e in weak}
+    if len(kinds) > 1:
+        raise ValueError(
+            "weakly imposed Dirichlet conditions with different forms or penalties (%s) in one system: the "
+            "numerical flux applies one to every Dirichlet face" % (
+                "; ".join("form %s penalty %s on %s" % (f, pen, ", ".join(sorted(
+                    {e["region"] for e in weak if (e.get("form"), e.get("penalty")) == (f, pen)})))
+                          for f, pen in sorted(kinds, key=str))))
+    ((form, penalty),) = kinds
+    return {"form": form or "symmetric", "penalty": None if penalty is None else float(penalty)}
+
+
+def weak_flux(problem, weak):
+    """The numerical flux class that imposes the problem's Dirichlet conditions weakly (see :func:`weak_dirichlet`).
+
+    Without advection, the diffusive exterior flux of the form: ``Diffusion_SIPG_exterior`` (symmetric, what the 1.x
+    notebooks use), ``Diffusion_NIPG_exterior`` (nonsymmetric) or ``Diffusion_IIPG_exterior`` (incomplete). With
+    advection, the ``Advection_DiagonalUpwind_Diffusion_*IPG_exterior`` classes. A stated penalty replaces the class's
+    own ``penalty_constant``. The class records how it was made (``recipe``: base class name, a boundary adjoint sign
+    (always ``None``: each form is a class of NumericalFlux), penalty if stated), which :func:`emit_pn` writes.
+    """
+    advective = any("advection" in eq for eq in problem["adr"]["equations"])
+    prefix = "Advection_DiagonalUpwind_Diffusion_" if advective else "Diffusion_"
+    form, penalty = weak["form"], weak["penalty"]
+    base_name = prefix + {"symmetric": "SIPG", "nonsymmetric": "NIPG", "incomplete": "IIPG"}[form] + "_exterior"
+    base = getattr(NumericalFlux, base_name)
+    adjoint = None
+    if penalty is None:
+        return base
+
+    class WeakDirichlet(base):
+        recipe = (base_name, adjoint, penalty)
+
+        def __init__(self, *args, **kwargs):
+            base.__init__(self, *args, **kwargs)
+            self.penalty_constant = penalty
+
+    WeakDirichlet.__name__ = base_name
+    return WeakDirichlet
 
 
 def mesh_constraint(h, dim, boundary_points=True):
@@ -834,6 +1091,7 @@ def numerics(problem, spaces, cells, time=None, quadrature_order=None,
             raise ValueError("no Proteus space for %s%d on simplices" % (family, order))
         n.femSpaces[i] = ELEMENTS[(family, order)]
         orders.append(order)
+    # a degree the spec states is used as stated; otherwise 2k + 2, capped
     q = quadrature_order or min(2 * max(orders) + 2, 5 if dim == 3 else 8)
     n.elementQuadrature = Quadrature.SimplexGaussQuadrature(dim, q)
     n.elementBoundaryQuadrature = Quadrature.SimplexGaussQuadrature(dim - 1, q)
@@ -875,6 +1133,10 @@ def numerics(problem, spaces, cells, time=None, quadrature_order=None,
     # nLevels > 1: the box mesh above is the coarsest, refined uniformly
     # levels-1 times; the solution of record is on the finest.
     n.nLevels = int(levels)
+    n.weakDirichlet = weak_dirichlet(problem, spaces)
+    if n.weakDirichlet is not None:
+        # every Dirichlet face is weak: no DOFs are set or eliminated (see keeps_dirichlet_dofs)
+        n.numericalFluxType = weak_flux(problem, n.weakDirichlet)
     if any(f == "DG" for f, _ in spaces.values()):
         n.numericalFluxType = NumericalFlux.Advection_DiagonalUpwind_Diffusion_IIPG_exterior \
             if all(f == "CG" for f, _ in spaces.values()) else \
@@ -895,8 +1157,10 @@ def numerics(problem, spaces, cells, time=None, quadrature_order=None,
         if names[0] != pressure or names[1:1 + dim] != velocity:
             raise ValueError("SUPG/PSPG needs the pressure first, then the velocity "
                              "(reorder the problem); got %s" % names)
-        n.subgridError = SubgridError.NavierStokesASGS_velocity_pressure(
-            coefficients, dim, lag=False)
+        n.subgridError = SubgridError.NavierStokesASGS_velocity_pressure(coefficients, dim, lag=ASGS["lag"], oldTau=False)
+    elif stabilization == "supg":
+        from proteus import SubgridError
+        n.subgridError = SubgridError.AdvectionDiffusionReaction_ASGS(coefficients, dim, lag=SUPG["lag"])
     if time is None:
         n.timeIntegration = TimeIntegration.NoIntegration
     else:
@@ -940,6 +1204,8 @@ def numerics(problem, spaces, cells, time=None, quadrature_order=None,
         # floor well under Newton's, so Newton still meets its tolerance
         n.linTolFac = 0.001
         n.l_atol_res = 0.001 * n.nl_atol_res
+    if solver == "petsc" and stabilization == "supg/pspg":
+        options = dict(PSPG_ITERATIVE, **options)
     # data, not a write to PETSc's options database: NS_base sets them
     # while it builds and runs the solvers, then puts the database back
     n.petscOptions = options
@@ -950,11 +1216,13 @@ def _name(obj):
     return obj.__name__ if isinstance(obj, type) else type(obj).__name__
 
 
-def describe(problem, n):
+def describe(problem, n, model=None):
     """The discrete problem ``n`` (from :func:`numerics`), as plain data.
 
     Names the Proteus classes each choice resolved to, so that a record of
     the run says exactly what was solved, not only what was asked for.
+    ``model`` is the level model that was solved: it knows the penalty a weak
+    Dirichlet flux used when the spec did not state one.
     """
     names = problem["adr"]["components"]
     out = {
@@ -980,6 +1248,16 @@ def describe(problem, n):
         out["subgrid_error"] = _name(n.subgridError)
     if getattr(n, "numericalFluxType", None) is not None:
         out["numerical_flux"] = _name(n.numericalFluxType)
+    weak = getattr(n, "weakDirichlet", None)
+    if weak is not None:
+        # as solved: an unstated penalty is the flux's own, which only the built flux knows (``model``)
+        flux = getattr(model, "numericalFlux", None)
+        out["weak_dirichlet"] = {"form": weak["form"]}
+        if flux is not None:
+            out["weak_dirichlet"].update(penalty=float(flux.penalty_constant),
+                                         boundary_adjoint_sign=float(flux.boundaryAdjoint_sigma))
+        elif weak["penalty"] is not None:
+            out["weak_dirichlet"]["penalty"] = weak["penalty"]
     if n.timeIntegration is not TimeIntegration.NoIntegration:
         out["time_step"] = float(n.DT)
     return out
@@ -1090,20 +1368,24 @@ def _refuse_positions_on_untagged_walls(problem):
 
 def setup(problem, spaces, cells, time=None, name="adr", stabilization="none",
           levels=1, tolerance=None, max_iterations=None, h=None,
-          linear_solver=None, petsc_options=None, mesh=None):
+          linear_solver=None, petsc_options=None, mesh=None, quadrature=None):
     """The problem as solved, its physics and numerics, and the system settings.
 
     Returns ``(problem, p, n, system)``: the problem (reordered pressure
     first for SUPG/PSPG), the Physics_base and Numerics_base, and a dict of
     the System_base settings (``tnList``, and for a time-dependent solve
     ``dt_system_fixed``). :func:`run` solves this; :func:`emit_pn` writes it
-    out as p, n and so files.
+    out as p, n and so files. ``quadrature`` is the degree the spec states
+    for the element and facet rules (default: 2k + 2, see :func:`numerics`).
     """
     if (stabilization or "none").lower() == "supg/pspg":
         velocity, pressure = velocity_pressure(problem)
         problem = reorder(problem, [pressure] + velocity)
+    elif (stabilization or "none").lower() == "supg":
+        problem = with_supg_blocks(check_problem(problem, "supg"))
     solver, _ = linear_solver_choice(problem, spaces, linear_solver, petsc_options)
-    if solver != "superlu" and not any(f == "DG" for f, _ in spaces.values()):
+    if (solver != "superlu" and not any(f == "DG" for f, _ in spaces.values())
+            and weak_dirichlet(problem) is None):
         # Dirichlet DOFs will be kept (see keeps_dirichlet_dofs)
         problem = with_kept_dof_diagonals(problem)
     region = problem["domain"].get("region")
@@ -1123,7 +1405,7 @@ def setup(problem, spaces, cells, time=None, name="adr", stabilization="none",
         problem = dict(problem, domain=dict(
             problem["domain"], region=periodic_region(problem["domain"]["region"], h)))
     p = physics(problem, name)
-    n = numerics(problem, spaces, cells, time, stabilization=stabilization,
+    n = numerics(problem, spaces, cells, time, quadrature_order=quadrature, stabilization=stabilization,
                  coefficients=p.coefficients, levels=levels,
                  tolerance=tolerance, max_iterations=max_iterations, h=h,
                  linear_solver=linear_solver, petsc_options=petsc_options)
@@ -1181,7 +1463,7 @@ def setup(problem, spaces, cells, time=None, name="adr", stabilization="none",
 
 def run(problem, spaces, cells, time=None, name="adr", stabilization="none",
         opts=None, levels=1, tolerance=None, max_iterations=None, h=None,
-        linear_solver=None, petsc_options=None, mesh=None):
+        linear_solver=None, petsc_options=None, mesh=None, quadrature=None):
     """Solve; return (NS_base, the finest level model, L2 errors at the end).
 
     ``time`` is None for a steady solve, or ``{"dt": ...}`` to step through
@@ -1201,7 +1483,7 @@ def run(problem, spaces, cells, time=None, name="adr", stabilization="none",
     runtime.start(log=None)
     problem, p, n, system = setup(problem, spaces, cells, time, name, stabilization,
                                   levels, tolerance, max_iterations, h,
-                                  linear_solver, petsc_options, mesh)
+                                  linear_solver, petsc_options, mesh, quadrature)
     if mesh is None:
         write_poly(p)
     so = defaults.System_base(name=name, pnList=[(p, n)], sList=[default_s])
@@ -1277,7 +1559,7 @@ def _function(dim, code):
 
 def emit_pn(problem, spaces, cells, time=None, name="adr", stabilization="none",
             levels=1, tolerance=None, max_iterations=None, directory=".", header=None,
-            h=None, linear_solver=None, petsc_options=None):
+            h=None, linear_solver=None, petsc_options=None, quadrature=None):
     """Write the problem as a classic Proteus ``<name>_p.py``, ``_n.py`` and ``_so.py``.
 
     The files say in Python exactly what :func:`run` builds in memory: the
@@ -1296,7 +1578,7 @@ def emit_pn(problem, spaces, cells, time=None, name="adr", stabilization="none",
     from proteus import SubgridError
     problem, p, n, system = setup(problem, spaces, cells, time, name, stabilization,
                                   levels, tolerance, max_iterations, h,
-                                  linear_solver, petsc_options)
+                                  linear_solver, petsc_options, quadrature=quadrature)
     keep = keeps_dirichlet_dofs(n, spaces)
     c = p.coefficients
     adr = problem["adr"]
@@ -1532,7 +1814,8 @@ def emit_pn(problem, spaces, cells, time=None, name="adr", stabilization="none",
     N = doc("Numerics") + [
         "from proteus.default_n import *",
         "from proteus import (FemTools, LinearAlgebraTools, LinearSolvers, NonlinearSolvers,",
-        "                     NumericalFlux, Quadrature, StepControl, SubgridError, TimeIntegration)",
+        "                     NumericalFlux, Quadrature, StepControl, SubgridError, TimeIntegration)"]
+    N += [
         "from %s_p import %s" % (name, ", ".join(["coefficients", "nd"] + (
             ["periodicDirichletConditions"] if periodic else []) + (
             ["fluxBoundaryConditions"] if keep else []))),
@@ -1555,13 +1838,30 @@ def emit_pn(problem, spaces, cells, time=None, name="adr", stabilization="none",
               "# replaced by u = g), the layout KSP_petsc4py expects",
               "numericalFluxType = NumericalFlux.StrongDirichletFactory(fluxBoundaryConditions,",
               "                                                         keepDOFs=True)"]
+    elif hasattr(n.numericalFluxType, "recipe"):
+        # a weak Dirichlet flux with a penalty or a boundary adjoint of the spec's (see weak_flux)
+        base_name, adjoint, penalty = n.numericalFluxType.recipe
+        N += ["# Dirichlet conditions imposed weakly: %s with the spec's %s" % (
+                  base_name, " and ".join(w for w, v in (("penalty", penalty), ("form", adjoint)) if v is not None)),
+              "class numericalFluxType(NumericalFlux.%s):" % base_name,
+              "    def __init__(self, *args, **kwargs):",
+              "        NumericalFlux.%s.__init__(self, *args, **kwargs)" % base_name]
+        if adjoint is not None:
+            N += ["        self.includeBoundaryAdjoint = True",
+                  "        self.boundaryAdjoint_sigma = %r" % adjoint]
+        if penalty is not None:
+            N.append("        self.penalty_constant = %r" % penalty)
     elif n.numericalFluxType is not default_n.numericalFluxType:
         N.append("numericalFluxType = %s" % _spelled(NumericalFlux, n.numericalFluxType))
     if n.subgridError is not None:
-        if not isinstance(n.subgridError, SubgridError.NavierStokesASGS_velocity_pressure):
+        if isinstance(n.subgridError, SubgridError.AdvectionDiffusionReaction_ASGS):
+            N.append("subgridError = SubgridError.AdvectionDiffusionReaction_ASGS("
+                     "coefficients, nd, lag=%r)" % SUPG["lag"])
+        elif isinstance(n.subgridError, SubgridError.NavierStokesASGS_velocity_pressure):
+            N.append("subgridError = SubgridError.NavierStokesASGS_velocity_pressure("
+                     "coefficients, nd, lag=%r, oldTau=%r)" % (ASGS["lag"], n.subgridError.oldTau))
+        else:
             raise ValueError("emit_pn does not know how to write %s" % type(n.subgridError).__name__)
-        N.append("subgridError = SubgridError.NavierStokesASGS_velocity_pressure("
-                 "coefficients, nd, lag=False)")
     if n.timeIntegration is TimeIntegration.NoIntegration:
         N.append("timeIntegration = TimeIntegration.NoIntegration   # steady")
     else:

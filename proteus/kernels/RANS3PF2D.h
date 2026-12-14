@@ -3084,7 +3084,7 @@ namespace proteus
                     calculateTangentialGradient(unit_normal,
                                                 &vel_grad_trial[i_nSpace],
                                                 vel_tgrad_test_i);
-                    phisErrorElement[i]+=std::abs(phisError[eN_k_nSpace+0])*p_test_dV[i];
+                    phisErrorElement[i]+=std::abs(phisError[eN_k])*p_test_dV[i];
                     /* std::cout<<"elemRes_mesh "<<mesh_vel[0]<<'\t'<<mesh_vel[2]<<'\t'<<p_test_dV[i]<<'\t'<<(q_dV_last[eN_k]/dV)<<'\t'<<dV<<std::endl; */
                     /* elementResidual_mesh[i] += ck.Reaction_weak(1.0,p_test_dV[i]) - */
                     /*   ck.Reaction_weak(1.0,p_test_dV[i]*q_dV_last[eN_k]/dV) - */
@@ -6654,7 +6654,7 @@ namespace proteus
                                                           isAdvectiveFluxBoundary_w[ebNE_kb],
                                                           dmom_u_ham_grad_p_ext[0],//=1/rho
                                                           normal,
-                                                          porosity_ext*dmom_u_acc_u_ext, //multiply by rho. mql. CHECK.
+                                                          dmom_u_acc_u_ext, //rho*porosity*phi_s_effect, as the residual passes it (C0 r23: porosity_ext* on top counted the porosity twice)
                                                           bc_p_ext,
                                                           bc_u_ext,
                                                           bc_v_ext,

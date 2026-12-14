@@ -11,6 +11,8 @@
 #include "rdls.h"
 #include "mcorr.h"
 #include "rans2p.h"
+#include "vms.h"
+#include "vms_faces.h"
 // With -DADRH_GENERATED the VOF and NCLS functors are the ones generator/generate.py emitted from the porous dam break's spec
 // (generated.h, ymf's sub-problems `vof` and `ncls`), and the module is adrh_gen; without it, the hand-written vof.h/ncls.h
 // ones, adrh_proto. A generated functor exists for the dimensions the spec was read in (`available`).
@@ -19,6 +21,30 @@
 #define ADRH_MODULE_NAME adrh_gen
 template <int nS> using VOFFunctor = adrh::generated::VOFCoefficients<nS>;
 template <int nS> using NCLSFunctor = adrh::generated::NCLSCoefficients<nS>;
+// the same sub-problems with the shock-capturing viscosity not lagged (proteus evaluates it at the current iterate until its lag switches on)
+template <int nS> using VOFUnlaggedFunctor = adrh::generated::VofUnlaggedCoefficients<nS>;
+template <int nS> using NCLSUnlaggedFunctor = adrh::generated::NclsUnlaggedCoefficients<nS>;
+// the scalar SUPG lag (`stabilization: {lagged: true}`: the advective velocity in tau is the previous time level's, the driver's aLast),
+// with the shock-capturing viscosity as stated (lagged) and not lagged
+template <int nS> using VOFSglagFunctor = adrh::generated::VofSglagCoefficients<nS>;
+template <int nS> using NCLSSglagFunctor = adrh::generated::NclsSglagCoefficients<nS>;
+template <int nS> using VOFUnlaggedSglagFunctor = adrh::generated::VofUnlaggedSglagCoefficients<nS>;
+template <int nS> using NCLSUnlaggedSglagFunctor = adrh::generated::NclsUnlaggedSglagCoefficients<nS>;
+template <int nS> using RdlsProteusSglagFunctor = adrh::generated::RdlsProteusSglagCoefficients<nS>;
+// item 2: RDLS with proteus's useExact (the sign's Heaviside H_phi_s a per-point input: the cut-cell Heaviside, rdls_sign; fields (phi_s, H_phi_s, h_phi, h_e)),
+// also with tau lagged, and MCorr with the porosity a per-point input (fields (phi, H_vof, theta, h_phi))
+template <int nS> using RdlsProteusExactFunctor = adrh::generated::RdlsProteusExactCoefficients<nS>;
+template <int nS> using RdlsProteusExactSglagFunctor = adrh::generated::RdlsProteusExactSglagCoefficients<nS>;
+template <int nS> using MCorrThetaFunctor = adrh::generated::MCorrThetaCoefficients<nS>;
+// row E (wave 12-11): MCorr with proteus's useExact (the Heaviside of the iterate and its Jacobian coefficient per-point inputs of the driver,
+// ymf's `exact_cut_cells` on an unknown argument), without and with the porosity; the porosity variants in 3D
+template <int nS> using MCorrExactFunctor = adrh::generated::MCorrExactCoefficients<nS>;
+template <int nS> using MCorrThetaExactFunctor = adrh::generated::MCorrThetaExactCoefficients<nS>;
+// row E: VOF with the porosity a per-point input (fields (v..., theta); ymf's `via: driver`), the shock-capturing and subgrid lags as stated
+template <int nS> using VofThetaFunctor = adrh::generated::VofThetaCoefficients<nS>;
+template <int nS> using VofThetaUnlaggedFunctor = adrh::generated::VofThetaUnlaggedCoefficients<nS>;
+template <int nS> using VofThetaSglagFunctor = adrh::generated::VofThetaSglagCoefficients<nS>;
+template <int nS> using VofThetaUnlaggedSglagFunctor = adrh::generated::VofThetaUnlaggedSglagCoefficients<nS>;
 template <int nS> using PorousVOFFunctor = adrh::generated::PorousVOFCoefficients<nS>;
 template <int nS> using PorousNCLSFunctor = adrh::generated::PorousNCLSCoefficients<nS>;
 // constructed problems (generator/make_inputs.py): a state coefficient kappa(u) in the flux, free, lagged to the previous iterate,
@@ -30,11 +56,25 @@ template <int nS> using TransportStepFunctor = adrh::generated::TransportStepCoe
 // Hamiltonian nonlinear in grad u: d(dH)/d(grad u) by dual numbers)
 template <int nS> using ReacdiffFunctor = adrh::generated::ReacdiffCoefficients<nS>;
 template <int nS> using RdlsNoscFunctor = adrh::generated::RdlsNoscCoefficients<nS>;
+// RDLS as proteus's kernel runs it: the spec's sub-problem and the background diffusion proteus adds (a stated diffusion term of the
+// constructed variant, generator/make_inputs.py rdls_proteus); fields (phi_s, h_phi, h_e)
+template <int nS> using RdlsProteusFunctor = adrh::generated::RdlsProteusCoefficients<nS>;
 // slice 3: RDLS (SUPG template) and MCorr (the Galerkin form of engine.h) from their sub-problems of the spec
 template <int nS> using RDLSFunctor = adrh::generated::RDLSCoefficients<nS>;
 template <int nS> using MCORRFunctor = adrh::generated::MCORRCoefficients<nS>;
 template <int nS> using PorousMCORRFunctor = adrh::generated::PorousMCORRCoefficients<nS>;
 template <int nS> using PorousRDLSFunctor = adrh::generated::PorousRDLSCoefficients<nS>;
+// the flow sub-problem (ASGS, vms.h): as written (conservative inertia), with the non-conservative inertia form stated, and with
+// proteus's viscosity mixing law (+ the subgrid error not lagged): constructed variants of the spec (generator/make_inputs.py)
+template <int nS> using FlowAsWritten = adrh::generated::FLOWCoefficients<nS>;
+template <int nS> using FlowNC = adrh::generated::FlowNCCoefficients<nS>;
+template <int nS> using FlowProteus = adrh::generated::FlowProteusCoefficients<nS>;
+template <int nS> using FlowUnlagged = adrh::generated::FlowUnlaggedCoefficients<nS>;
+template <int nS> using FlowAlias = adrh::generated::FlowAliasCoefficients<nS>;          // subgrid velocity and shock-capturing viscosity not lagged
+template <int nS> using FlowScAlias = adrh::generated::FlowScAliasCoefficients<nS>;    // subgrid velocity lagged, shock-capturing viscosity not
+// the weak Dirichlet words the generated faces read: form nonsymmetric (adjoint sign -1); form incomplete and a stated penalty
+template <int nS> using FlowNonsym = adrh::generated::FlowNonsymCoefficients<nS>;
+template <int nS> using FlowIncomplete = adrh::generated::FlowIncompleteCoefficients<nS>;
 #else
 #define ADRH_MODULE_NAME adrh_proto
 template <int nS> using VOFFunctor = adrh::VOFCoefficients<nS>;
@@ -112,7 +152,7 @@ template <class C> constexpr bool kGalerkin = std::is_base_of_v<adrh::DenseMasks
 // NCLS's sign-change flag per element. A functor the spec did not state for this dimension is refused.
 template <class C, class S>
 py::tuple supgElements(Arr xn, Arr u, Arr qp, Arr qw, Arr fields, Arr beta, Arr numDiffLast, Arr h, const adrh::SUPGParameters &P,
-                       bool withCut)
+                       bool withCut, const double *aLast = nullptr, bool withA = false)
 {
   constexpr int nS = S::nS, nD = S::nDOF;
   if constexpr (!adrh::Available<C>::value || kGalerkin<C>)
@@ -127,6 +167,8 @@ py::tuple supgElements(Arr xn, Arr u, Arr qp, Arr qw, Arr fields, Arr beta, Arr 
       throw std::invalid_argument("fields must be (nE, nQ, " + std::to_string(C::nFields) + ") for this functor");
     py::array_t<double> R({nE, nD}), J({nE, nD, nD}), nd_({nE, nQ}), cfl({nE, nQ});
     py::array_t<int> cut(nE);
+    py::array_t<double> aOut({nE, nQ, nS});
+    if (P.lag_tau && !aLast) throw std::invalid_argument("the functor lags tau (stabilization lagged: true): the previous time level's a = df + dH is an input (aLast)");
     double *Rp = R.mutable_data(), *Jp = J.mutable_data(), *np = nd_.mutable_data(), *cp = cfl.mutable_data();
     int *cutp = cut.mutable_data();
     const double *X = xn.data(), *U = u.data(), *F = fields.data(), *B = beta.data(), *NL = numDiffLast.data(), *H = h.data();
@@ -135,10 +177,12 @@ py::tuple supgElements(Arr xn, Arr u, Arr qp, Arr qw, Arr fields, Arr beta, Arr 
       for (int eN = 0; eN < nE; ++eN)
       {
         adrh::scalarSUPGElement<C, S>(C(), P, X + eN * nD * 3, U + eN * nD, nQ, qp.data(), qw.data(), F + eN * nQ * C::nFields,
-                                      B + eN * nQ, NL + eN * nQ, H[eN], Rp + eN * nD, Jp + eN * nD * nD, np + eN * nQ, cp + eN * nQ);
+                                      B + eN * nQ, NL + eN * nQ, H[eN], Rp + eN * nD, Jp + eN * nD * nD, np + eN * nQ, cp + eN * nQ,
+                                      aLast ? aLast + eN * nQ * nS : nullptr, aOut.mutable_data() + eN * nQ * nS);
         cutp[eN] = withCut && adrh::signChangeElement<nD>(U + eN * nD) ? 1 : 0;
       }
     }
+    if (withA) return py::make_tuple(R, J, nd_, cfl, cut, aOut);       // aOut (nE, nQ, nS): this call's a, the lag's next aLast
     if (withCut) return py::make_tuple(R, J, nd_, cfl, cut);
     return py::make_tuple(R, J, nd_, cfl);
   }
@@ -201,6 +245,22 @@ py::object withGenerated(const std::string &kernel, F &&f)
 {
   if (kernel == "vof") return f(VOFFunctor<nS>{});
   if (kernel == "ncls") return f(NCLSFunctor<nS>{});
+  if (kernel == "vof_unlagged") return f(VOFUnlaggedFunctor<nS>{});
+  if (kernel == "ncls_unlagged") return f(NCLSUnlaggedFunctor<nS>{});
+  if (kernel == "vof_sglag") return f(VOFSglagFunctor<nS>{});
+  if (kernel == "ncls_sglag") return f(NCLSSglagFunctor<nS>{});
+  if (kernel == "vof_unlagged_sglag") return f(VOFUnlaggedSglagFunctor<nS>{});
+  if (kernel == "ncls_unlagged_sglag") return f(NCLSUnlaggedSglagFunctor<nS>{});
+  if (kernel == "rdls_proteus_sglag") return f(RdlsProteusSglagFunctor<nS>{});
+  if (kernel == "rdls_proteus_exact") return f(RdlsProteusExactFunctor<nS>{});
+  if (kernel == "rdls_proteus_exact_sglag") return f(RdlsProteusExactSglagFunctor<nS>{});
+  if (kernel == "mcorr_theta") return f(MCorrThetaFunctor<nS>{});
+  if (kernel == "mcorr_exact") return f(MCorrExactFunctor<nS>{});
+  if (kernel == "mcorr_theta_exact") return f(MCorrThetaExactFunctor<nS>{});
+  if (kernel == "vof_theta") return f(VofThetaFunctor<nS>{});
+  if (kernel == "vof_theta_unlagged") return f(VofThetaUnlaggedFunctor<nS>{});
+  if (kernel == "vof_theta_sglag") return f(VofThetaSglagFunctor<nS>{});
+  if (kernel == "vof_theta_unlagged_sglag") return f(VofThetaUnlaggedSglagFunctor<nS>{});
   if (kernel == "porous_vof") return f(PorousVOFFunctor<nS>{});
   if (kernel == "porous_ncls") return f(PorousNCLSFunctor<nS>{});
   if (kernel == "transport") return f(TransportFunctor<nS>{});
@@ -209,6 +269,7 @@ py::object withGenerated(const std::string &kernel, F &&f)
   if (kernel == "reacdiff") return f(ReacdiffFunctor<nS>{});
   if (kernel == "rdls_nosc") return f(RdlsNoscFunctor<nS>{});
   if (kernel == "rdls") return f(RDLSFunctor<nS>{});
+  if (kernel == "rdls_proteus") return f(RdlsProteusFunctor<nS>{});
   if (kernel == "mcorr") return f(MCORRFunctor<nS>{});
   if (kernel == "porous_rdls") return f(PorousRDLSFunctor<nS>{});
   if (kernel == "porous_mcorr") return f(PorousMCORRFunctor<nS>{});
@@ -770,6 +831,78 @@ PYBIND11_MODULE(ADRH_MODULE_NAME, m)
     });
   });
 
+  // RDLS's sign S = H(eps, phi) - ImH(eps, phi) at the points with useExact (RDLS.h; mcorr.h RdlsSign): xn (nE, nD, 3), phi at the
+  // nodes of each element phi_e (nE, nD), xref (nQ, 3) the reference points as RDLS.h hands them to equivalent_polynomials, eps and
+  // phi_q (nE, nQ). Returns S (nE, nQ) and icase (nE): 1 uncut, 0 cut (-1 below the interface). useExact = 0 is the regularized sign.
+  m.def("rdls_sign", [](int nd, Arr xn, Arr phi_e, Arr xref, Arr eps, Arr phi_q, int useExact) {
+    const int nE = xn.shape(0), nD = xn.shape(1), nQ = xref.shape(0);
+    if (nd != 2 && nd != 3) throw std::invalid_argument("rdls_sign: 2D and 3D only");
+    if (nD != nd + 1 || phi_e.shape(1) != nD || xref.shape(1) != 3 || eps.shape(0) != nE || eps.shape(1) != nQ || phi_q.shape(0) != nE || phi_q.shape(1) != nQ)
+      throw std::invalid_argument("rdls_sign: xn (nE, nS+1, 3), phi_e (nE, nS+1), xref (nQ, 3), eps and phi_q (nE, nQ)");
+    py::array_t<double> S({nE, nQ});
+    py::array_t<int> icase(nE);
+    auto run = [&](auto nSt, auto nQt) {
+      constexpr int NS = decltype(nSt)::value, NQ = decltype(nQt)::value;
+      adrh::RdlsSign<NS, NQ> gf(useExact != 0);
+      for (int eN = 0; eN < nE; ++eN)
+        icase.mutable_data()[eN] = gf.element(xn.data() + eN * nD * 3, phi_e.data() + eN * nD, xref.data(), eps.data() + eN * nQ,
+                                              phi_q.data() + eN * nQ, S.mutable_data() + eN * nQ);
+    };
+    auto byQ = [&](auto nSt) {
+      switch (nQ)
+      {
+        case 3: run(nSt, std::integral_constant<int, 3>{}); break;
+        case 4: run(nSt, std::integral_constant<int, 4>{}); break;
+        case 5: run(nSt, std::integral_constant<int, 5>{}); break;
+        case 6: run(nSt, std::integral_constant<int, 6>{}); break;
+        case 7: run(nSt, std::integral_constant<int, 7>{}); break;
+        case 12: run(nSt, std::integral_constant<int, 12>{}); break;     // the degree-6 triangle rule useExact asks of the deck
+        default: throw std::invalid_argument("rdls_sign: nQ must be 3-7 or 12");
+      }
+    };
+    if (nd == 2) byQ(std::integral_constant<int, 2>{});
+    else byQ(std::integral_constant<int, 3>{});
+    return py::make_tuple(S, icase);
+  });
+
+  // MCorr's exact Heaviside of the iterate at the points (mcorr.h MCorrExact): xn (nE, nD, 3), phi_e (nE, nD) = (phi + u) at the nodes, xref
+  // (nQ, 3) the reference points as MCorr.h hands them to equivalent_polynomials, qp (nQ, nS) the same in the basis' coordinates. Returns
+  // H (nE, nQ), dr (nE, nQ) = D / max(|grad(phi + u)|, 1e-12) (the Jacobian's reaction coefficient without the porosity, MCorr.h's analytic
+  // route) and icase (nE): 1 above, -1 below the interface, 0 cut.
+  m.def("mcorr_exact", [](int nd, Arr xn, Arr phi_e, Arr xref, Arr qp) {
+    return dispatchSpace(nd, "p1", [&](auto spaceTag) -> py::tuple {
+      using S = decltype(spaceTag);
+      constexpr int nS = S::nS, nD = S::nDOF;
+      const int nE = xn.shape(0), nQ = xref.shape(0);
+      if (xn.shape(1) != nD || xn.shape(2) != 3 || phi_e.shape(0) != nE || phi_e.shape(1) != nD || xref.shape(1) != 3 || qp.shape(0) != nQ || qp.shape(1) != nS)
+        throw std::invalid_argument("mcorr_exact: xn (nE, nS+1, 3), phi_e (nE, nS+1), xref (nQ, 3), qp (nQ, nS)");
+      py::array_t<double> H({nE, nQ}), dr({nE, nQ});
+      py::array_t<int> icase(nE);
+      auto run = [&](auto nQt) {
+        constexpr int NQ = decltype(nQt)::value;
+        adrh::MCorrExact<S, NQ> gf;
+        for (int eN = 0; eN < nE; ++eN)
+          icase.mutable_data()[eN] = gf.element(xn.data() + eN * nD * 3, phi_e.data() + eN * nD, xref.data(), qp.data(),
+                                                H.mutable_data() + eN * nQ, dr.mutable_data() + eN * nQ);
+      };
+      switch (nQ)       // the rules SimplexGaussQuadrature gives (2D: 1 3 4 6 7 12, 3D: 1 4 5 14 15 24) up to the degree-6 one useExact asks of the deck
+      {
+        case 1: run(std::integral_constant<int, 1>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+        case 5: run(std::integral_constant<int, 5>{}); break;
+        case 6: run(std::integral_constant<int, 6>{}); break;
+        case 7: run(std::integral_constant<int, 7>{}); break;
+        case 12: run(std::integral_constant<int, 12>{}); break;
+        case 14: run(std::integral_constant<int, 14>{}); break;
+        case 15: run(std::integral_constant<int, 15>{}); break;
+        case 24: run(std::integral_constant<int, 24>{}); break;
+        default: throw std::invalid_argument("mcorr_exact: nQ must be one of 1, 3-7, 12, 14, 15, 24");
+      }
+      return py::make_tuple(H, dr, icase);
+    });
+  });
+
   // RANS2P's element integrals (rans2p.h, the two-phase Navier-Stokes VMS element): xn (nE, nD, 3), u (nE, 1 + nS, nD)
   // with the components p, u_0, .., qp (nQ, nS), qw (nQ), fields (nE, nQ, 3 + 3 nS) as NavierStokesFields orders them,
   // h_e (nE), and params = (rho_0, nu_0, rho_1, nu_1, g_0, g_1, g_2, alphaBDF, Ct_sge, Cd_sge, C_dc, useMetrics, hFactor,
@@ -801,6 +934,102 @@ PYBIND11_MODULE(ADRH_MODULE_NAME, m)
       return py::make_tuple(R, J, qv, qnd, qcfl);
     });
   });
+
+#ifdef ADRH_GENERATED
+  // The generated flow functor in the ASGS template (vms.h): xn (nE, nD, 3), u (nE, nc, nD) in the functor's component order,
+  // qp (nQ, nS), qw (nQ), fields (nE, nQ, nFields) as VMSFields orders them, h_e (nE), params = (alphaBDF, Ct_sge, Cd_sge, hFactor,
+  // MOMENTUM_SGE, PRESSURE_SGE, VELOCITY_SGE, exactJacobian). Returns R, J, q_velocity (nE, nQ, nS), q_numDiff, q_cfl.
+  m.def("vms_element", [](const std::string &kernel, int nd, Arr xn, Arr u, Arr qp, Arr qw, Arr fields, Arr h_e, Arr params) {
+    return dispatchSpace(nd, "p1", [&](auto spaceTag) -> py::object {
+      using S = decltype(spaceTag);
+      constexpr int nS = S::nS, nD = S::nDOF, nc = 1 + nS;
+      const int nE = xn.shape(0), nQ = qw.shape(0);
+      if (params.shape(0) != 8) throw std::invalid_argument("vms_element: 8 params");
+      const double *q = params.data();
+      adrh::VMSParams P{q[0], q[1], q[2], q[3], q[4], q[5], q[6], static_cast<int>(q[7])};
+      auto run = [&](const auto &coef) -> py::object {
+        using Co = std::decay_t<decltype(coef)>;
+        if constexpr (!adrh::Available<Co>::value)
+          throw std::invalid_argument("vms_element: no generated flow functor of this name in " + std::to_string(nS) + "D");
+        else
+        {
+          constexpr int nF = adrh::VMSFields<nS, Co::nFields>::nFields;
+          if (u.ndim() != 3 || u.shape(0) != nE || u.shape(1) != nc || u.shape(2) != nD)
+            throw std::invalid_argument("vms_element: u must be (nE, nc, nD)");
+          if (fields.ndim() != 3 || fields.shape(0) != nE || fields.shape(1) != nQ || fields.shape(2) != nF)
+            throw std::invalid_argument("vms_element: fields must be (nE, nQ, " + std::to_string(nF) + ")");
+          py::array_t<double> R({nE, nc, nD}), J({nE, nc, nD, nc, nD}), qv({nE, nQ, nS}), qnd({nE, nQ}), qcfl({nE, nQ});
+          {
+            py::gil_scoped_release release;
+            for (int eN = 0; eN < nE; ++eN)
+              adrh::vmsElement<Co, S>(coef, P, xn.data() + eN * nD * 3, u.data() + eN * nc * nD, nQ, qp.data(), qw.data(),
+                                      fields.data() + eN * nQ * nF, h_e.data()[eN], R.mutable_data() + eN * nc * nD,
+                                      J.mutable_data() + eN * nc * nD * nc * nD, qv.mutable_data() + eN * nQ * nS,
+                                      qnd.mutable_data() + eN * nQ, qcfl.mutable_data() + eN * nQ);
+          }
+          return py::make_tuple(R, J, qv, qnd, qcfl);
+        }
+      };
+      if (kernel == "flow") return run(FlowAsWritten<nS>{});
+      if (kernel == "flow_nc") return run(FlowNC<nS>{});
+      if (kernel == "flow_proteus") return run(FlowProteus<nS>{});
+      if (kernel == "flow_unlagged") return run(FlowUnlagged<nS>{});
+      if (kernel == "flow_alias") return run(FlowAlias<nS>{});
+      if (kernel == "flow_sc_alias") return run(FlowScAlias<nS>{});
+      if (kernel == "flow_nonsym") return run(FlowNonsym<nS>{});
+      if (kernel == "flow_incomplete") return run(FlowIncomplete<nS>{});
+      throw std::invalid_argument("no generated flow kernel " + kernel);
+    });
+  });
+  // The exterior faces of the generated flow functor (vms_faces.h): xn (nF, nD, 3) and u (nF, nc, nD) of each face's element (the
+  // functor's component order), faceLocal (nF), xi (nFaces_ref, nQf, nS), qwf (nQf), ff (nF, nQf, VMSFaceFields::nFields: the functor's
+  // reads, then the boundary data), params = (C_b). Returns R (nF, nc, nD), J (nF, nc, nD, nc, nD), the mass flux (nF, nQf) and the
+  // face velocity (nF, nQf, nS).
+  m.def("vms_faces", [](const std::string &kernel, int nd, Arr xn, Arr u, IArrV faceLocal, Arr xi, Arr qwf, Arr ff, Arr params) {
+    return dispatchSpace(nd, "p1", [&](auto spaceTag) -> py::object {
+      using S = decltype(spaceTag);
+      constexpr int nS = S::nS, nD = S::nDOF, nc = 1 + nS;
+      const int nF = xn.shape(0), nQf = qwf.shape(0);
+      if (params.shape(0) != 1) throw std::invalid_argument("vms_faces: 1 param (C_b)");
+      const adrh::VMSFaceParams P{params.data()[0]};
+      auto run = [&](const auto &coef) -> py::object {
+        using Co = std::decay_t<decltype(coef)>;
+        if constexpr (!adrh::Available<Co>::value)
+          throw std::invalid_argument("vms_faces: no generated flow functor of this name in " + std::to_string(nS) + "D");
+        else if constexpr (!Co::facesAvailable)
+          throw std::invalid_argument("vms_faces: the spec's faces are not generated for this functor (see generated.h)");
+        else
+        {
+          constexpr int nFF = adrh::VMSFaceFields<nS, Co::nFields>::nFields;
+          if (u.ndim() != 3 || u.shape(0) != nF || u.shape(1) != nc || u.shape(2) != nD)
+            throw std::invalid_argument("vms_faces: u must be (nF, nc, nD)");
+          if (ff.ndim() != 3 || ff.shape(0) != nF || ff.shape(1) != nQf || ff.shape(2) != nFF)
+            throw std::invalid_argument("vms_faces: ff must be (nF, nQf, " + std::to_string(nFF) + ")");
+          py::array_t<double> R({nF, nc, nD}), J({nF, nc, nD, nc, nD}), flux({nF, nQf}), vel({nF, nQf, nS});
+          const int *fl = faceLocal.data();
+          {
+            py::gil_scoped_release release;
+            for (int f = 0; f < nF; ++f)
+              adrh::vmsExteriorFace<Co, S>(coef, P, xn.data() + f * nD * 3, u.data() + f * nc * nD, fl[f], nQf,
+                                           xi.data() + fl[f] * nQf * nS, qwf.data(), ff.data() + f * nQf * nFF,
+                                           R.mutable_data() + f * nc * nD, J.mutable_data() + f * nc * nD * nc * nD,
+                                           flux.mutable_data() + f * nQf, vel.mutable_data() + f * nQf * nS);
+          }
+          return py::make_tuple(R, J, flux, vel);
+        }
+      };
+      if (kernel == "flow") return run(FlowAsWritten<nS>{});
+      if (kernel == "flow_nc") return run(FlowNC<nS>{});
+      if (kernel == "flow_proteus") return run(FlowProteus<nS>{});
+      if (kernel == "flow_unlagged") return run(FlowUnlagged<nS>{});
+      if (kernel == "flow_alias") return run(FlowAlias<nS>{});
+      if (kernel == "flow_sc_alias") return run(FlowScAlias<nS>{});
+      if (kernel == "flow_nonsym") return run(FlowNonsym<nS>{});
+      if (kernel == "flow_incomplete") return run(FlowIncomplete<nS>{});
+      throw std::invalid_argument("no generated flow kernel " + kernel);
+    });
+  });
+#endif
 
   // RANS2P's exterior faces (rans2p.h navierStokesExteriorFace): xn (nF, nD, 3) and u (nF, 1 + nS, nD) of each face's element,
   // faceLocal (nF) the element's local face, xi (nFaces_ref, nQf, nS) the reference faces' points in element coordinates,
@@ -859,7 +1088,7 @@ PYBIND11_MODULE(ADRH_MODULE_NAME, m)
           py::dict d;
           d["nFields"] = C::nFields; d["galerkin"] = false; d["tauForm"] = C::tauForm; d["face"] = (int)C::face;
           d["hasF"] = C::hasF; d["hasH"] = C::hasH; d["hasR"] = C::hasR; d["usesPoint"] = adrh::Flag_usesPoint<C>::value;
-          d["scFactor"] = C::scFactor; d["scBeta"] = C::scBeta; d["scReference"] = C::scReference; d["scLagged"] = C::scLagged;
+          d["scFactor"] = C::scFactor; d["scBeta"] = C::scBeta; d["scReference"] = C::scReference; d["scLagged"] = C::scLagged; d["subgridLagged"] = C::subgridLagged;
           return d;
         }
         return py::none();
@@ -874,6 +1103,26 @@ PYBIND11_MODULE(ADRH_MODULE_NAME, m)
         using C = decltype(functor);
         if constexpr (!adrh::Available<C>::value || kGalerkin<C>) throw std::invalid_argument("no generated SUPG functor of this name in this dimension");
         else return supgElements<C, S>(xn, u, qp, qw, fields, beta, numDiffLast, h, C::supgParameters(alpha, exactJacobian), true);
+        return py::tuple();
+      });
+    });
+  });
+  // The same with the scalar SUPG lag's input: aLast (nE, nQ, nS) is the previous time level's a = df + dH at the points (what the
+  // functor with `stabilization: {lagged: true}` takes tau's velocity from). Returns R, J, numDiff, cfl, cut and aOut (nE, nQ, nS):
+  // this call's a, which a lagging driver keeps as the next step's aLast. A functor that does not lag ignores aLast.
+  m.def("generated_supg_lag", [](const std::string &kernel, int nd, Arr xn, Arr u, Arr qp, Arr qw, Arr fields, Arr beta, Arr numDiffLast,
+                                 Arr h, double alpha, bool exactJacobian, Arr aLast) {
+    return dispatchSpace(nd, "p1", [&](auto spaceTag) {
+      using S = decltype(spaceTag);
+      return withGenerated<S::nS>(kernel, [&](auto functor) -> py::tuple {
+        using C = decltype(functor);
+        if constexpr (!adrh::Available<C>::value || kGalerkin<C>) throw std::invalid_argument("no generated SUPG functor of this name in this dimension");
+        else
+        {
+          if (aLast.ndim() != 3 || aLast.shape(0) != xn.shape(0) || aLast.shape(1) != qw.shape(0) || aLast.shape(2) != S::nS)
+            throw std::invalid_argument("aLast must be (nE, nQ, nS)");
+          return supgElements<C, S>(xn, u, qp, qw, fields, beta, numDiffLast, h, C::supgParameters(alpha, exactJacobian), true, aLast.data(), true);
+        }
         return py::tuple();
       });
     });
@@ -901,6 +1150,54 @@ PYBIND11_MODULE(ADRH_MODULE_NAME, m)
                                            R.mutable_data(), J.mutable_data());
           }
           return py::make_tuple(R, J);
+        }
+        return py::tuple();
+      });
+    });
+  });
+  // What a Galerkin functor hands the other models at the points of every element (MCorr: q_u, q_r, and q_n from grad u): u, the
+  // functor's reaction r (T.r[0], the spec's) and grad u at each point. fields as generated_galerkin's. Returns u, r (nE, nQ) and
+  // grad u (nE, nQ, nS).
+  m.def("generated_galerkin_points", [](const std::string &kernel, int nd, Arr xn, Arr u, Arr qp, Arr fields) {
+    return dispatchSpace(nd, "p1", [&](auto spaceTag) {
+      using S = decltype(spaceTag);
+      return withGenerated<S::nS>(kernel, [&](auto functor) -> py::tuple {
+        using C = decltype(functor);
+        constexpr int nS = S::nS, nD = S::nDOF;
+        if constexpr (!adrh::Available<C>::value || !kGalerkin<C>) throw std::invalid_argument("no generated Galerkin functor of this name in this dimension");
+        else
+        {
+          const int nE = xn.shape(0), nQ = qp.shape(0);
+          if (fields.ndim() != 3 || fields.shape(0) != nE || fields.shape(1) != nQ || fields.shape(2) != C::nFields)
+            throw std::invalid_argument("fields must be (nE, nQ, " + std::to_string(C::nFields) + ") for this functor");
+          C coef;
+          coef.fields = fields.data(); coef.nQ = nQ;
+          py::array_t<double> qu({nE, nQ}), qr({nE, nQ}), qg({nE, nQ, nS});
+          {
+            py::gil_scoped_release release;
+            for (int eN = 0; eN < nE; ++eN)
+            {
+              const C Ce = coef.bindElement(eN);
+              adrh::PointGeometry<S> G;
+              for (int q = 0; q < nQ; ++q)
+              {
+                G.compute(xn.data() + eN * nD * 3, qp.data() + q * nS);
+                double uq[1] = {0.0}, gu[1][nS] = {};
+                for (int b = 0; b < nD; ++b)
+                {
+                  uq[0] += u.data()[eN * nD + b] * G.w[b];
+                  for (int I = 0; I < nS; ++I) gu[0][I] += u.data()[eN * nD + b] * G.gw[b][I];
+                }
+                adrh::Terms<1, nS> T;
+                T.zero();
+                Ce.bindPoint(q).evaluate(0.0, G.x, uq, gu, T);
+                qu.mutable_data()[eN * nQ + q] = uq[0];
+                qr.mutable_data()[eN * nQ + q] = T.r[0];
+                for (int I = 0; I < nS; ++I) qg.mutable_data()[(eN * nQ + q) * nS + I] = gu[0][I];
+              }
+            }
+          }
+          return py::make_tuple(qu, qr, qg);
         }
         return py::tuple();
       });

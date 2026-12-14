@@ -13,8 +13,9 @@
 #               The delayed-lag shock capturing of kernels.Dissipation and Kappa is measured end to end by test_state_oracle.py
 #               (damBreakLevelSet turbulence=1: dofs 7.5e-10 / 2.5e-10 off one interval after a hot start before, bitwise
 #               after); kernels.TADR, VOS3P and RANS3PSed carry the same machine (DelayedLagState) and are tested only by
-#               test_delayed_lag_state.py: no deck of theirs has been hot started yet. kernels.SW2D's (the same machine, in
-#               kernels/SW2D.py, track B1's file until cekees/proteus#358 merges) is still `unmeasured`.
+#               test_delayed_lag_state.py: no deck of theirs has been hot started yet. kernels.SW2D's (the same machine) is
+#               measured end to end by test_hotstart_sw2d.py (SUPG dam break, fourth step on: 1.2e-2 off before, bitwise after),
+#               with the coefficients' h/u/v_dof_sge.
 #               ShockCapturing.ResGradQuad_SC (and ResGrad_SC, HamiltonJacobi_SC: LaggedNumDiffState, the array the residual
 #               reads, written back in place) is measured by test_state_oracle.py on test/ci/ladr_2d (lag=True): dofs
 #               0.07-0.12 off one interval after a hot start before, bitwise after; the other two are the same code, no deck.
@@ -23,10 +24,21 @@
 #               has its own): the first is measured by test_state_oracle.py on test/ci/ladr_2d_sglag (dofs 3e-2 off one interval
 #               after a hot start before, bitwise after); the other two are the same code, tested by test_lagged_sge_state.py.
 #               The TransientSubscales variant tracks subscales too and stays `unmeasured`.
-#               TimeIntegration LinearSSPRKintegration, LinearSSPRKPIintegration and SSPRKPIintegration (ExplicitRK_base) stay
-#               `unmeasured` and no hot start can measure them today: the decks that select them are the vortex/rotation ones, whose
-#               NCLS/VOF kernels fail to construct the integrator (no elementResidual yet, TimeIntegration.py:1833), and the DG decks
-#               (test/dg, dambreak_1d dgpk), whose space has no readFunctionXdmf, so `-H` stops before the first step.
+#               kernels.RDLS.SubgridError with lag=True (C0 round 24, `lagged: true` of the RDLS stabilization) carries the lagged
+#               dH_sge and the dH it is refreshed from (state()/set_state(), in place; None unlagged, where dH_sge is dH itself):
+#               RDLS's calculateCoefficients/calculateElementResidual do nothing, so the step's start copies the dH the PREVIOUS
+#               residual left into dH_sge, and a retry after RDLS's solve read the failed attempt's. Measured (test_kernel_retry_state.py
+#               rdls_lag and rdls_lag_mcorr: pro_run_mpi.py, dambreak_short.ymf, serial, the first step's RDLS or MCorr solve failed,
+#               step size kept): the end of the run was 0.58 off in the pressure (1e-4 in the level sets) with dH_sge alone, bitwise
+#               with dH; RDLS unlagged was bitwise throughout. The control (RDLS_NOSTATE=1) is another run again. The round trip is
+#               test_rdls_subgrid_error_lag.py.
+#               TimeIntegration ExplicitRK_base (LinearSSPRKintegration, LinearSSPRKPIintegration, SSPRKPIintegration inherit it): slot 0
+#               of the stage values, m^n and the spatial residual at u^n per component (space E). Measured by test_state_oracle.py on
+#               test/dg la_gauss_2d_dgp1 (RKDG P1) and test_hotstart_rk.py: a hot start without it is 100% off in u after the
+#               archived step (relative L2 1.0), with it bitwise, serial and on 1/2/3 ranks. The DG space has no readFunctionXdmf,
+#               so a hot start of these decks takes the dofs from the solver state (NumericalSolution._dofsFromState). The vortex /
+#               rotation decks' `rk` branch cannot construct the integrator on the kernel level models NCLS/VOF (no elementResidual:
+#               they integrate with NCLS.RKEV / VOF.RKEV); ExplicitRK_base now says so when asked to.
 #               SplitOperator.ISO_fixed_MinModelStep's stepFailures is reset when the sequence is accepted (it kept the count for
 #               the whole run); it carries nothing else and stays `unmeasured` until a gwvd deck is hot started.
 #               kernels.Richards.ThetaScheme carries rho_nodal_old and use_rho_nodal_old with m_last (the nodal density of the
@@ -86,7 +98,7 @@ SC kernels.RANS2P ShockCapturing state
 SC kernels.RANS3PF ShockCapturing state
 SC kernels.RANS3PSed ShockCapturing state
 SC kernels.RDLS ShockCapturing rebuilt
-SC kernels.SW2D ShockCapturing unmeasured
+SC kernels.SW2D ShockCapturing state
 SC kernels.TADR ShockCapturing state
 SC kernels.VOF ShockCapturing state
 SC kernels.VOF3P ShockCapturing state
@@ -119,7 +131,7 @@ SG kernels.NCLS3P SubgridError unmeasured
 SG kernels.RANS2P SubgridError state
 SG kernels.RANS3PF SubgridError rebuilt
 SG kernels.RANS3PSed SubgridError unmeasured
-SG kernels.RDLS SubgridError unmeasured
+SG kernels.RDLS SubgridError state
 SG kernels.SW2D SubgridError unmeasured
 SG kernels.TADR SubgridError unmeasured
 SG kernels.VOF SubgridError unmeasured
@@ -137,8 +149,7 @@ SO SplitOperator Sequential_NonUniformFixedStep unmeasured
 SO SplitOperator Sequential_tnList unmeasured
 STEP StepControl FLCBDF_controller follows
 STEP StepControl FLCBDF_controller_sys follows
-STEP StepControl GustafssonFullNewton_dt_controller unmeasured
-STEP StepControl HeuristicNL_dt_controller unmeasured
+STEP StepControl HeuristicNL_dt_controller state
 STEP StepControl Min_dt_RKcontroller unmeasured
 STEP StepControl Min_dt_cfl_controller rebuilt
 STEP StepControl Min_dt_controller rebuilt
@@ -154,7 +165,7 @@ STEP kernels.RDLS PsiTC unmeasured
 TI TimeIntegration BackwardEuler state
 TI TimeIntegration BackwardEuler_cfl state
 TI TimeIntegration CentralDifference_2ndD unmeasured
-TI TimeIntegration ExplicitRK_base unmeasured
+TI TimeIntegration ExplicitRK_base state
 TI TimeIntegration FLCBDF state
 TI TimeIntegration FLCBDF_TwophaseDarcy_fc state
 TI TimeIntegration ForwardEuler unmeasured
@@ -162,13 +173,13 @@ TI TimeIntegration ForwardEuler_A unmeasured
 TI TimeIntegration ForwardEuler_H unmeasured
 TI TimeIntegration IMEX_AD_Euler unmeasured
 TI TimeIntegration IMEX_HJ_Euler unmeasured
-TI TimeIntegration LinearSSPRKPIintegration unmeasured
-TI TimeIntegration LinearSSPRKintegration unmeasured
+TI TimeIntegration LinearSSPRKPIintegration state
+TI TimeIntegration LinearSSPRKintegration state
 TI TimeIntegration OuterTheta unmeasured
 TI TimeIntegration PsiTCtte state
 TI TimeIntegration PsiTCtte_new state
 TI TimeIntegration SSP state
-TI TimeIntegration SSPRKPIintegration unmeasured
+TI TimeIntegration SSPRKPIintegration state
 TI TimeIntegration VBDF state
 TI kernels.GN_SW2DCV RKEV state
 TI kernels.NCLS RKEV state

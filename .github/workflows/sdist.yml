@@ -153,7 +153,7 @@ jobs:
           environment-file: environment-ci.yml
           activate-environment: proteus-dev
 
-      # ymf comes from PyPI at the floor the environment files state (ymf >=0.3.1).
+      # ymf comes from PyPI at the floor the environment files state (their "ymf >=" pip entry).
       # It used to come from "git+https://github.com/proteustoolkit/ymf.git@main", a
       # moving branch resolved at run time, so the same proteus commit passed or
       # failed depending on when it ran relative to an ymf merge: cekees/proteus#46
@@ -479,6 +479,16 @@ jobs:
         if: always()
         shell: bash
         run: cat "$RUNNER_TEMP/runner_load.txt" || true
+
+      # The notebooks under notebooks/ run top to bottom against the proteus installed above, so they may use any
+      # part of it; a cell that raises, including a failed assert, fails the step. One leg is enough.
+      - name: Run the notebooks
+        if: matrix.leg.name == 'linux-64 / py3.12' && matrix.suite == 'main'
+        shell: bash -l {0}
+        run: |
+          export MPLBACKEND="AGG" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+          mkdir notebook_output && cd notebook_output
+          python -m pytest -v -p no:cacheprovider --nbmake --nbmake-timeout=600 ../notebooks
 
       # The main suite's artifact keeps its name; the FSI suite's gets a suffix. Each carries the raw data
       # (.coverage, hence include-hidden-files) for the coverage job to combine.

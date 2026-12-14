@@ -19,7 +19,7 @@ system step controller (Sequential_MinAdaptiveModelStep_SS has no deck of its ow
 RAISERANK=r raises a ValueError on rank r only, at its first archive write (NS_base.archiveInitialSolution), as one
 rank's Archiver did in a 4096-rank run whose other ranks then waited in a collective until the wall time ran out.
 FT and OPTS set the final time and the deck's other options, DTOUT the archive interval (default FT);
-SLOWARCHIVE=s makes every archive write s seconds slower; WALLLIMIT=hh:mm:ss passes --wall-limit; STATEEVERY=n passes --state-every n; WALLSTEPS=n (WALLCOST=s: a checkpoint is taken to cost s of those seconds, default 0) stops the run at the step boundary after its n-th accepted system step, for its wall limit; HOTSTART=t hot-starts from the archive the directory holds (-H -t t, HOTSTARTMODE continue or restart); STOPAT=t ends the run at output time t (any deck); DIR and SO run another deck under DIR instead: SO is
+LATOLLOG=file writes every model's l_atol_res and nl_atol_res; SLOWARCHIVE=s makes every archive write s seconds slower; WALLLIMIT=hh:mm:ss passes --wall-limit; STATEEVERY=n passes --state-every n; STATEMODE=dofs passes --state-mode dofs; WALLSTEPS=n (WALLCOST=s: a checkpoint is taken to cost s of those seconds, default 0) stops the run at the step boundary after its n-th accepted system step, for its wall limit; HOTSTART=t hot-starts from the archive the directory holds (-H -t t, HOTSTARTMODE continue or restart); STOPAT=t ends the run at output time t (any deck), STOPIDX=k at the k-th entry of its output times; MAXDT=dt caps the model step of HeuristicNL_dt_controller at dt; STEPEXACT=1 sets so.systemStepExact; DIR and SO run another deck under DIR instead: SO is
 parun's file arguments ("x_so.py", "x_p.py x_n.py" or "--SWEs x.py") and OPTS the whole -C string.
 """
 import glob, os, runpy, shutil, sys
@@ -58,6 +58,27 @@ def boundary_integral_gauges(pList, nList):
             n.auxiliaryVariables = list(getattr(n, "auxiliaryVariables", [])) + [gauge]
 
 
+if os.environ.get("MAXDT"):
+    # MAXDT=dt: no model step of a HeuristicNL_dt_controller (or its subclasses) is longer than dt: the reference of the
+    # step-size error of a run (the same method with a smaller step), see HANDOFF_2026-12-0X_c14-r5-done.md
+    from proteus import StepControl as _SC
+    _choose_dt_model = _SC.HeuristicNL_dt_controller.choose_dt_model
+    def _capped_choose_dt_model(self):
+        _choose_dt_model(self)
+        if self.dt_model > float(os.environ["MAXDT"]):
+            self.dt_model = float(os.environ["MAXDT"])
+            self.set_dt_allLevels()
+            self.setSubsteps([self.t_model])
+    _SC.HeuristicNL_dt_controller.choose_dt_model = _capped_choose_dt_model
+
+if os.environ.get("NOSTATE"):
+    # NOSTATE=<class>[,<class>...] (a class of proteus.TimeIntegration or proteus.StepControl): its state() returns None, so
+    # the run archives and restores nothing of it: the control of a hot start test of that owner's state
+    from proteus import StepControl, TimeIntegration
+    for _name in os.environ["NOSTATE"].split(","):
+        _cls = getattr(TimeIntegration, _name, None) or getattr(StepControl, _name)
+        _cls.state = lambda self: None
+
 _init = NS.NS_base.__init__
 def init(self, so, pList, nList, *args, **kwargs):
     if os.environ.get("NOHOTSTARTMODE"):
@@ -69,6 +90,17 @@ def init(self, so, pList, nList, *args, **kwargs):
             nout = nList[0].nDTout or 1
             so.tnList = [float(i) * nList[0].T / float(nout) for i in range(nout + 1)]
         so.tnList = [t for t in so.tnList if t <= float(os.environ["STOPAT"]) + 1.0e-12]
+    if os.environ.get("STOPIDX"):
+        # STOPIDX=k: the run ends at the k-th output time after the opening ones (the deck's own tnList, or the one
+        # NumericalSolution builds from nDTout): the same output time in two runs of different step sequences
+        if so.tnList is None:
+            nout = nList[0].nDTout or 1
+            so.tnList = [float(i) * nList[0].T / float(nout) for i in range(nout + 1)]
+        so.tnList = list(so.tnList)[:int(os.environ["STOPIDX"]) + 1]
+    if os.environ.get("STEPEXACT"):
+        # STEPEXACT=1: the system steps land on the output times (so.systemStepExact), for a deck that turns it off; the state
+        # oracle's dump is taken where the controller first lands a step from an output time
+        so.systemStepExact = bool(int(os.environ["STEPEXACT"]))
     if os.environ.get("SYSTEMCONTROLLER"):
         # SYSTEMCONTROLLER=<class in proteus.SplitOperator>: run the deck under that system step controller
         so.systemStepControllerType = getattr(SplitOperator, os.environ["SYSTEMCONTROLLER"])
@@ -87,8 +119,47 @@ def init(self, so, pList, nList, *args, **kwargs):
     result = _init(self, so, pList, nList, *args, **kwargs)
     if os.environ.get("STATEDUMP"):
         install_state_dump(self)
+    if os.environ.get("ITSLOG"):
+        install_its_log(self)
+    if os.environ.get("LATOLLOG"):
+        # LATOLLOG=<file>: one line per model, ``<model> l_atol_res nl_atol_res`` as the run uses them
+        with open(os.environ["LATOLLOG"], "a") as f:
+            for p, n in zip(pList, nList):
+                f.write("%s %r %r\n" % (p.name, n.l_atol_res, n.nl_atol_res))
     return result
 NS.NS_base.__init__ = init
+
+
+def install_its_log(ns):
+    """ITSLOG=<file>: one line per accepted model step, ``<model> <t_model> <dt_model> <its> <rank>``: the step the model's step
+    controller just took and the Newton iterations of its nonlinear solve (the finest level's). A hot start's first steps
+    against the uninterrupted run's show whether the step sequence and the solver work continue."""
+    from proteus import Comm
+    rank = Comm.get().rank()
+    for model in ns.modelList:
+        controller = model.stepController
+        original = controller.updateTimeHistory
+        # the Krylov iterations and the linear solves of the step so far (columns 6 and 7: the linear solver's
+        # ``its`` after each solve, summed over the step; a direct solver counts what it reports)
+        linear = {"its": 0, "solves": 0}
+        for level_solver in model.solver.solverList:
+            ls = getattr(level_solver, "linearSolver", None)
+            if ls is None:
+                continue
+            def solve(*args, _orig=ls.solve, _ls=ls, _lin=linear, **kwargs):
+                result = _orig(*args, **kwargs)
+                _lin["its"] += int(getattr(_ls, "its", 0) or 0)
+                _lin["solves"] += 1
+                return result
+            ls.solve = solve
+        def updateTimeHistory(*args, _orig=original, _model=model, _c=controller, _lin=linear, **kwargs):
+            with open(os.environ["ITSLOG"], "a") as f:
+                f.write("%s %.17g %.17g %d %d %d %d\n" % (_model.name, _c.t_model, _c.dt_model,
+                                                          _model.solver.solverList[-1].its, rank,
+                                                          _lin["its"], _lin["solves"]))
+            _lin["its"] = _lin["solves"] = 0
+            return _orig(*args, **kwargs)
+        controller.updateTimeHistory = updateTimeHistory
 
 
 def install_state_dump(ns):
@@ -108,6 +179,22 @@ def install_state_dump(ns):
             if abs(controller.t_system_last - t) <= 1.0e-9 * max(1.0, abs(t)):
                 pending.remove((k, t))
                 from proteus import Comm
+                if os.environ.get("TRANSPLANT") and k == 0:
+                    # TRANSPLANT=<full_0 dump> TRANSPLANTPATHS=<fnmatch patterns, comma separated; ! excludes>: write the
+                    # uninterrupted run's values over the hot start's at the restore, to find which owner a difference
+                    # comes from (the hand method of C17 round 1, as a switch)
+                    import fnmatch, snapshot
+                    saved = state_oracle.load(os.environ["TRANSPLANT"] % Comm.get().rank())
+                    pats = os.environ["TRANSPLANTPATHS"].split(",")
+                    yes = [q for q in pats if not q.startswith("!")]
+                    no = [q[1:] for q in pats if q.startswith("!")]
+                    for path, (_, setter) in snapshot.collect(ns).items():
+                        if path in saved and any(fnmatch.fnmatchcase(path, q) for q in yes) \
+                                and not any(fnmatch.fnmatchcase(path, q) for q in no):
+                            try:
+                                setter(saved[path])
+                            except Exception:
+                                pass
                 state_oracle.dump(ns, "%s_%d_p%d.pkl" % (os.environ["STATEDUMP"], k, Comm.get().rank()))
         return original(tExact)
     controller.stepExact_system = stepExact_system
@@ -120,6 +207,18 @@ if os.environ.get("OTHERPARTITION"):
         f[3:] += 1  # same ranks and mesh, other pieces of it
         return f
     NS.NS_base._solver_state_fingerprint = _other_partition
+
+if os.environ.get("UNMOVABLE"):
+    # BackwardEuler also carries an array that is one row per nothing (7 rows: no element, face or dof count), so the
+    # state of every model that steps with it cannot be moved to another partition (C14 M1)
+    from proteus import TimeIntegration as _TI
+    _be_state, _be_set = _TI.BackwardEuler.state, _TI.BackwardEuler.set_state
+    def _be_state_odd(self):
+        st = _be_state(self)
+        if st is not None:
+            st["odd_history"] = np.zeros(7)
+        return st
+    _TI.BackwardEuler.state = _be_state_odd
 
 if os.environ.get("NORESTORE"):
     NS.NS_base.restoreSystemStepState = lambda self: None
@@ -318,6 +417,9 @@ if os.environ.get("WALLLIMIT"):
 if os.environ.get("STATEEVERY"):
     # --state-every N: the solver state with every N-th frame (default: the final step and checkpoints only)
     sys.argv += ['--state-every', os.environ["STATEEVERY"]]
+if os.environ.get("STATEMODE"):
+    # --state-mode full|dofs: what the solver state holds (default full)
+    sys.argv += ['--state-mode', os.environ["STATEMODE"]]
 # the source tree's driver when there is one: an installed parun is a copy made at install time
 PARUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "scripts", "parun")
 runpy.run_path(PARUN if os.path.isfile(PARUN) else shutil.which('parun'), run_name='__main__')

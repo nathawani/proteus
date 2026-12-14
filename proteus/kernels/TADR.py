@@ -127,7 +127,10 @@ class NumericalFlux(Advection_DiagonalUpwind_Diffusion_IIPG_exterior):
             getDiffusiveFluxBoundaryConditions)#,
             #getPeriodicBoundaryConditions)#
   
-class RKEV(TimeIntegration.SSP):
+from proteus.kernels.SSPStages import SSPStageState
+
+
+class RKEV(SSPStageState, TimeIntegration.SSP):
     """
     Wrapper for SSPRK time integration using EV
 
@@ -416,7 +419,7 @@ def checkCoupledQuadrature(modelA, nameA, modelB, nameB):
         if pA.shape != pB.shape or not np.allclose(pA, pB, rtol=0.0, atol=1e-14):
             raise ValueError(
                 "Coupled models {} and {} do not share an {} quadrature rule "
-                "({} vs {} points per element). Coupled fields (velocity, "
+                "({} vs {} points per element). Coupled fields (velocity, level set, "
                 "theta, rho) are exchanged as raw quadrature arrays, so both "
                 "models must be given the same elementQuadrature and "
                 "elementBoundaryQuadrature in their _n.py files, and the same "
@@ -823,11 +826,14 @@ class Coefficients(TC_base):
         
 
     #: what the next step reads before it refreshes it: preStep copies q_v to q_v_old before it refreshes q_v from the
-    #: flow model (the low-order flux of STABILIZATION_TYPE 2-4 lags against q_v_old). A hot start rebuilds it at attach
-    #: time from a flow model that has not stepped, and firstStep is False, so nothing re-seeds it. (q_rho, nodal_rho and
-    #: q_porosity_old, the other lagged-looking arrays of the coupling, were measured not to matter: the levee decks'
-    #: hot starts are bitwise without them, test_state_oracle.py levee_small*.)
-    _state_arrays = ("q_v",)
+    #: flow model (the low-order flux of STABILIZATION_TYPE 2-4 lags against q_v_old). q_porosity_old is the porosity
+    #: of the previous step's end, which the first residual reads (it is refreshed only in postStep). A hot start
+    #: rebuilds both at attach time from a flow model that has not stepped, and firstStep is False, so nothing re-seeds
+    #: them. q_porosity_old did not matter while the flow model's predictor did nothing (the levee decks' hot starts
+    #: were bitwise without it); with the predictor acting the first Newton solve of Richards starts elsewhere and the
+    #: transport step after the hot start moved by 0.05 in theta, a 1e-7 difference after one output interval
+    #: (test_state_oracle.py levee_small_ev4_fct). (q_rho and nodal_rho are rewritten before they are read.)
+    _state_arrays = ("q_v", "q_porosity_old")
 
     def state(self):
         """The coupling lag of this transport model: the arrays above, and on the level model the carried fluid
@@ -839,8 +845,12 @@ class Coefficients(TC_base):
         if m is None or not hasattr(self, "q_v_old"):
             return None
         out = {k: np.array(getattr(self, k), copy=True) for k in self._state_arrays if hasattr(self, k)}
-        if getattr(m, '_use_edge_flux', 0):
+        if hasattr(m, 'M_dof'):
+            # also without the flow model's fluxes: every FCT stage moves M_dof to M_low (_adoptFluidMass), so a
+            # step that is retried starts from the failed attempt's M unless it is put back (a roundoff-level
+            # difference, 3e-16 in M, 1.8e-12 in u after the retried step)
             out["M_dof"] = np.array(m.M_dof, copy=True)
+        if getattr(m, '_use_edge_flux', 0):
             out["M_carried"] = 1 if getattr(m, '_M_carried', False) else 0
             # the nodal density the flow model's next preStep reads (it takes it only once every node is positive)
             out["rho_nodal"] = np.array(m.rho_nodal, copy=True)
@@ -853,6 +863,10 @@ class Coefficients(TC_base):
                 out["carried_M"] = np.array([carried[t] for t in times], dtype='d')
         return out
 
+    def state_spaces(self):
+        #the carried masses are a history: one row per carried time, the dofs along the second axis
+        return {"carried_t": "S", "carried_M": "D0#1"}
+
     def set_state(self, state):
         m = self.model
         for k in self._state_arrays:
@@ -860,6 +874,7 @@ class Coefficients(TC_base):
                 getattr(self, k)[...] = state[k]
         if "M_dof" in state:
             m.M_dof[:] = state["M_dof"]
+        if "M_carried" in state:
             m._M_carried = bool(state["M_carried"])
             m.rho_nodal[:] = state["rho_nodal"]
         if "carried_n" in state and hasattr(m, 'carriedStorage'):

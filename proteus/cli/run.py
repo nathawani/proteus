@@ -116,6 +116,11 @@ def add_parser(subparsers):
                         "archived frame after the initial one (frames N, 2N, ...); 0 (the "
                         "default): at the final step and at a checkpoint "
                         "only, the other frames carry the solution alone")
+    g.add_argument("--state-mode", choices=("full", "dofs"), default="full",
+                   help="full (the default): the solver state holds every lagged array of the models; "
+                        "dofs: it leaves out the coupled fields at the quadrature points that a continue "
+                        "hot start rebuilds from the restored solution (about half of a two-phase "
+                        "model's state); a hot start reads either")
     g.add_argument("--wall-limit", default=None, metavar="HH:MM:SS",
                    help="stop at a step boundary with room for a checkpoint before this much wall "
                         "time has passed (or 'scheduler': the SLURM or PBS job's end) and exit "
@@ -199,6 +204,7 @@ def _options(args):
         hotStart=args.hot_start,
         hotStartMode=args.hot_start_mode,
         stateEvery=args.state_every,
+        stateMode=args.state_mode,
         wallLimit=args.wall_limit,
         hotStartTime=args.hot_start_time,
         writeVPP=args.write_vpp,
@@ -370,7 +376,7 @@ def run(args):
     error = _data_dir(comm, args.data_dir)
     if error:
         print("pro run: " + error, file=sys.stderr)
-        comm.comm.tompi4py().Abort(2)
+        runtime.abort_job(comm.comm.tompi4py(), 2)
     Profiling.procID = comm.rank()
     Profiling.logAllProcesses = args.log_all_processes
     if args.verbose:
