@@ -978,6 +978,55 @@ namespace proteus
       inline double PSIB_z() { return basis.PSIB_z(); }
     };
 
+    // ---- small geometry helpers ---------------------------------------------------------------------------------------
+    // The solution-jump lift of one Gamma_f-cut cell (Leveque & Li 1994; Ji et al. 2014). With a prescribed jump
+    // [u] = u_b - u_a, the unknowns stay one per node and each branch adds a known nodal field: branch a carries u + JA,
+    // branch b carries u + JB, with JA_i = -[u]_i at a node on the + side (phi_f > 0) and JB_i = [u]_i at a node on the -
+    // side. The jump is taken at each node's own position, so a varying jump keeps its gradient. Every term that reads
+    // a branch field (bulk, Nitsche, ghost penalty, SCIFEM, triply-cut edge) must add this lift, or it is inconsistent
+    // as soon as [u] != 0; CutGeometry builds it once per cut cell (jumpA, jumpB) so no term rebuilds it.
+    template <int nDOF>
+    inline void solutionJumpLift(const double *phi_f, const double *jump, double *JA, double *JB)
+    {
+      for (int i = 0; i < nDOF; i++)
+      {
+        if (phi_f[i] > 0.0)
+        {
+          JA[i] = -jump[i];
+          JB[i] = 0.0;
+        }
+        else
+        {
+          JA[i] = 0.0;
+          JB[i] = jump[i];
+        }
+      }
+    }
+
+    // The unit normal of a fitted cut with its sign fixed. The fit (Simplex::get_normal) gives the normal of the cut
+    // only up to the sign the node permutation leaves, so it is turned to agree with a reference normal at the same
+    // point: today the model's own level-set normal (ADR's embeddedBoundary_normal_q / immersedBoundary_normal_q).
+    template <int nSpace>
+    inline void orientedNormal(const double *fit_normal, const double *ref_normal, double *n)
+    {
+      double sign = 0.0;
+      double norm_exact = 0.0, norm_cut = 0.0;
+      for (int I = 0; I < nSpace; I++)
+      {
+        sign += ref_normal[I] * fit_normal[I];
+        n[I] = fit_normal[I];
+        norm_cut += n[I] * n[I];
+        norm_exact += ref_normal[I] * ref_normal[I];
+      }
+      assert(std::fabs(1.0 - norm_cut) < 1.0e-8);
+      assert(std::fabs(1.0 - norm_exact) < 1.0e-8);
+      (void)norm_cut;
+      (void)norm_exact;
+      if (sign < 0.0)
+        for (int I = 0; I < nSpace; I++)
+          n[I] *= -1.0;
+    }
+
     // The geometry of the cuts of a mesh, built once by prepare() and read by the residual and the Jacobian alike.
     //
     // For every element: how the solid level set (phi_s, Gamma_s) and the fluid-interface level set (phi_f, Gamma_f) cut
@@ -1040,6 +1089,10 @@ namespace proteus
       // amplitude of the flux-jump lift J*psi on a Gamma_f-cut cell: the per-cell J_f minus the flux jump the
       // solution-jump lift already carries (nonzero only when the solution jump varies over the cell); 0 elsewhere
       inline double fluxLift(proteus_index_t eN) const { return slot_f_[eN] >= 0 ? flux_lift_[slot_f_[eN]] : 0.0; }
+      // the solution-jump lift of a Gamma_f-cut cell: nodal coefficients JA, JB such that branch a carries u + JA and
+      // branch b carries u + JB (see solutionJumpLift); all zero on every other cell. Built once, like the fits.
+      inline const double *jumpA(proteus_index_t eN) const { return slot_f_[eN] >= 0 ? &jump_a_[(std::size_t)slot_f_[eN] * nDOF] : zeros_; }
+      inline const double *jumpB(proteus_index_t eN) const { return slot_f_[eN] >= 0 ? &jump_b_[(std::size_t)slot_f_[eN] * nDOF] : zeros_; }
       // interior faces, ascending, both elements carrying fluid: the faces of Gamma_s-cut elements (ghost penalty)
       // and the faces Gamma_f cuts (SCIFEM)
       inline const std::vector<proteus_index_t> &cutfemFaces() const { return cutfem_faces_; }
@@ -1068,6 +1121,8 @@ namespace proteus
         cf_s_.clear();
         gf_f_.clear();
         flux_lift_.clear();
+        jump_a_.clear();
+        jump_b_.clear();
         comp_A_.clear(); comp_B_.clear(); comp_DA_.clear(); comp_DB_.clear(); comp_DFm_.clear(); comp_DFa_.clear();
         std::vector<proteus_index_t> cutfem, ifem;
         // canonical objects an uncut element reads (an uncut cell's fits are the constants 1 or 0; D and the normal
@@ -1134,6 +1189,12 @@ namespace proteus
             slot_f_[eN] = (int)gf_f_.size();
             gf_f_.push_back(gff_scratch);
             flux_lift_.push_back(0.0);
+            double jump[nDOF], JA[nDOF], JB[nDOF];
+            for (int j = 0; j < nDOF; j++)
+              jump[j] = in.solutionJump_nodes[in.l2g[eN * nDOF + j]];
+            solutionJumpLift<nDOF>(phi_f, jump, JA, JB);
+            jump_a_.insert(jump_a_.end(), JA, JA + nDOF);
+            jump_b_.insert(jump_b_.end(), JB, JB + nDOF);
           }
           // --- an element cut by both: composite fits per intersected region (2D only)
           int demoted = 0;
@@ -1232,6 +1293,8 @@ namespace proteus
       std::vector<cutquadric::SolidFit> cf_s_;
       std::vector<GfF> gf_f_;
       std::vector<double> flux_lift_;
+      std::vector<double> jump_a_, jump_b_; // nDOF per Gamma_f-cut cell, in slot_f_ order
+      const double zeros_[nDOF] = {};
       std::vector<double> comp_A_, comp_B_, comp_DA_, comp_DB_, comp_DFm_, comp_DFa_;
       GfS gf_s_pos_, gf_s_neg_;
       GfF gf_f_pos_, gf_f_neg_;
@@ -1373,22 +1436,8 @@ namespace proteus
         }
         if (!(in.fluxJumpLift && liftCell))
           return fluxLiftJ;
-        // the solution-jump lift (assign_jump_side's node pattern): branch a is u + JA, branch b is u + JB
-        double JA[nDOF], JB[nDOF];
-        for (int i = 0; i < nDOF; i++)
-        {
-          const double jump_i = in.solutionJump_nodes[in.l2g[eN * nDOF + i]];
-          if (phi_f[i] > 0.0)
-          {
-            JA[i] = -jump_i;
-            JB[i] = 0.0;
-          }
-          else
-          {
-            JA[i] = 0.0;
-            JB[i] = jump_i;
-          }
-        }
+        // the solution-jump lift of this cell, stored by prepare() just before: branch a is u + JA, branch b is u + JB
+        const double *JA = jumpA(eN), *JB = jumpB(eN);
         bool jumpVaries = false;
         const double jump0 = in.solutionJump_nodes[in.l2g[eN * nDOF]];
         for (int i = 1; i < nDOF; i++)
@@ -1524,6 +1573,17 @@ namespace proteus
           grad_ujb[I] += fluxLift * psi_b_grad[I];
         }
       }
+      // The branch fields WITH both lifts, summed over the combined nodal coefficients u_i + JA_i (u_i + JB_i) in one pass,
+      // then the flux-jump lift fluxLift*psi added: the face terms (SCIFEM) form their branch fields this way.
+      // Mathematically fieldA + lift, but the sum is taken in a different order, so the two are not bit for bit equal.
+      inline void liftedFieldA(const double *u, const double *JA, const double fluxLift, double &val, double *grad) const
+      {
+        liftedField(u, JA, fluxLift, va, va_grad, psi_a, psi_a_grad, val, grad);
+      }
+      inline void liftedFieldB(const double *u, const double *JB, const double fluxLift, double &val, double *grad) const
+      {
+        liftedField(u, JB, fluxLift, vb, vb_grad, psi_b, psi_b_grad, val, grad);
+      }
       // test functions times the quadrature weight dV
       inline void weight(const double dV, double *ua_test_dV, double *ub_test_dV, double *ua_grad_test_dV, double *ub_grad_test_dV) const
       {
@@ -1540,6 +1600,17 @@ namespace proteus
       }
 
     private:
+      static inline void liftedField(const double *u, const double *J, const double fluxLift, const double *v, const double *gv,
+                                     const double psi, const double *psi_grad, double &val, double *grad)
+      {
+        double c[nDOF];
+        for (int j = 0; j < nDOF; j++)
+          c[j] = u[j] + J[j];
+        field(c, v, gv, val, grad);
+        val += fluxLift * psi;
+        for (int I = 0; I < nSpace; I++)
+          grad[I] += fluxLift * psi_grad[I];
+      }
       static inline void field(const double *c, const double *v, const double *gv, double &val, double *grad)
       {
         val = 0.0;
@@ -1645,11 +1716,12 @@ namespace proteus
     };
     // ---- face setup shared by the face terms (ghost penalty, SCIFEM, triply-cut edge) ---------------------------------
 
-    // What the face terms read about the mesh, as plain pointers. The model fills it from its own arguments.
+    // What the face terms read about the mesh, as plain pointers. The model fills it from its own arguments. (The
+    // solution-jump lift is not here: the face terms read it from CutGeometry, like every other term.)
     struct FaceMesh
     {
       double *mesh_dof, *mesh_trial_trace_ref, *mesh_grad_trial_trace_ref, *boundaryJac_ref, *normal_ref, *dS_ref,
-        *u_grad_trial_trace_ref, *u_dof, *phi_f_nodes, *phi_s_nodes, *jump_nodes;
+        *u_grad_trial_trace_ref, *u_dof, *phi_f_nodes, *phi_s_nodes;
       proteus_index_t *mesh_l2g, *u_l2g, *eb_elements;
       int *eb_local;
       bool immersed, embedded;

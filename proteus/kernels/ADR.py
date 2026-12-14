@@ -932,6 +932,22 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         self.nElementBoundaryQuadraturePoints_global = (self.mesh.nElements_global*
                                                         self.mesh.nElementBoundaries_element*
                                                         self.nElementBoundaryQuadraturePoints_elementBoundary)
+        # The same face quadrature points in reference-ELEMENT coordinates, face by face: xB_ref_faces[face, point, :].
+        # The cut-cell geometry evaluates its fits and the two-sided basis there; they depend on the cut, so unlike the
+        # standard basis they cannot be tabulated once. Proteus maps each face's points the same way when it builds the
+        # trace tables (ElementMaps.getBasisValuesTraceRef, through boundaryMapList) but keeps only the tables, so the
+        # points are mapped here. Do not pass xB_ref instead: it holds the points in the face's own coordinates
+        # (t, 0, 0), and Simplex::calculate(..., isBoundary=True) reads its points as reference-element coordinates
+        # (x = node0 + Jac_0 xi), so every face's points would land on the local node0->node1 edge -- correct only for
+        # local face 2. (Until 2026-12 the kernel rebuilt these points from the P1 trace table, mesh_trial_trace_ref,
+        # whose barycentric values are the coordinates only for an affine P1 simplex map; mapping them here does not need that.)
+        _refElement = self.u[0].femSpace.elementMaps.referenceElement
+        self.xB_ref_faces = np.zeros((_refElement.nElementBoundaries,
+                                      self.nElementBoundaryQuadraturePoints_elementBoundary, 3), 'd')
+        for _ebN in _refElement.range_nElementBoundaries:
+            for _k in range(self.nElementBoundaryQuadraturePoints_elementBoundary):
+                _xiHat = _refElement.boundaryMapList[_ebN](self.elementBoundaryQuadraturePoints[_k])
+                self.xB_ref_faces[_ebN, _k, :len(_xiHat)] = _xiHat
         #
         #simplified allocations for test==trial and also check if space is mixed or not
         #
@@ -1152,6 +1168,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["mesh_l2g"] = self._mesh_l2g()
         argsDict["x_ref"] = self.elementQuadraturePoints
         argsDict["xB_ref"] = self.elementBoundaryQuadraturePoints
+        argsDict["xB_ref_faces"] = self.xB_ref_faces
         argsDict["dV_ref"] = self.elementQuadratureWeights[('u',0)]
         argsDict["u_trial_ref"] = self.u[0].femSpace.psi
         argsDict["u_grad_trial_ref"] = self.u[0].femSpace.grad_psi
@@ -1310,6 +1327,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["mesh_l2g"] = self._mesh_l2g()
         argsDict["x_ref"] = self.elementQuadraturePoints
         argsDict["xB_ref"] = self.elementBoundaryQuadraturePoints
+        argsDict["xB_ref_faces"] = self.xB_ref_faces
         argsDict["dV_ref"] = self.elementQuadratureWeights[('u',0)]
         argsDict["u_trial_ref"] = self.u[0].femSpace.psi
         argsDict["u_grad_trial_ref"] = self.u[0].femSpace.grad_psi
@@ -1481,7 +1499,9 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         e.g. mesh adaptation, or a new time step for a moving interface - so
         the C++ layer recomputes and refreshes its per-element equivalent-
         polynomial/IFEM cache on the next residual/Jacobian call instead of
-        reusing stale cut-cell data.
+        reusing stale cut-cell data. The cache also holds what is built from
+        the prescribed interface jumps (the solution-jump lift and the
+        flux-jump lift amplitude), so call it when those change too.
         """
         self.recompute_ifem_geometry = True
     def calculateElementQuadrature(self):

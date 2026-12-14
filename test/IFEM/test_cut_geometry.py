@@ -74,3 +74,23 @@ def test_jacobian_before_any_residual_equals_the_converged_jacobian(opts, name, 
     lm.recompute_ifem_geometry = False
     lm.getJacobian(lm.jacobian)
     np.testing.assert_allclose(np.array(lm.nzval), expected, rtol=0.0, atol=1e-12 * np.abs(expected).max())
+
+
+@pytest.mark.parametrize("order", [1, 2])
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_face_points_are_the_points_of_the_trace_tables(opts, name, order):
+    """The face quadrature points the cut geometry evaluates its fits and two-sided basis at (xB_ref_faces, mapped in
+    ADR.py) are, in reference-element coordinates, the points proteus evaluated its trace tables at: on an affine
+    simplex the P1 mesh trace table (elementMaps.psi_trace) holds the barycentric coordinates of those points, so the
+    two agree exactly, and every point of face f has barycentric coordinate f equal to zero."""
+    lm = solved_model(opts, name, order)
+    nd = lm.nSpace_global
+    xf = lm.xB_ref_faces
+    psi = lm.u[0].femSpace.elementMaps.psi_trace  # (face, point, P1 node)
+    assert xf.shape == (nd + 1, lm.nElementBoundaryQuadraturePoints_elementBoundary, 3)
+    assert np.array_equal(xf[:, :, :nd], psi[:, :, 1:nd + 1])
+    assert not xf[:, :, nd:].any()
+    lam0 = 1.0 - xf[:, :, :nd].sum(axis=2)
+    for f in range(nd + 1):
+        lam_f = lam0[f] if f == 0 else xf[f, :, f - 1]
+        assert np.abs(lam_f).max() < 1e-15

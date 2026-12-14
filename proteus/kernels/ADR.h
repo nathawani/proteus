@@ -50,7 +50,7 @@ namespace proteus
 		// nEBQ is sized for ALL faces (nDOF_mesh_trial_element * nQuadraturePoints_elementBoundary),
 		// not one face, so the immersed-interface facet terms can evaluate va/vb at the quadrature
 		// points of the face they are actually integrating -- see the xB_ref_faces comment in
-		// calculateResidual for why passing the reference *boundary* points directly is wrong.
+		// ADR.py (LevelModel.__init__) for why passing the reference *boundary* points directly is wrong.
 		// Degree k of the fitted H/ImH/D polynomials (GfType, the triply-cut composite fits, the edge
 		// fits). Each cut-cell term is sum_q w_q*fit*F, exact when deg F <= k AND k + deg F <= the
 		// element rule's degree. The Gamma_s Nitsche penalty / Robin terms are degree 2p. P1: k=3 with
@@ -97,30 +97,11 @@ namespace proteus
 		inline void prepareGeometry(arguments_dict &args, const bool curved)
 		{
 			proteus::pyarray<double> &x_ref = args.array<double>("x_ref");
-			proteus::pyarray<double> &mesh_trial_trace_ref = args.array<double>("mesh_trial_trace_ref");
 			proteus::pyarray<double> &mesh_dof = args.array<double>("mesh_dof");
 			proteus::pyarray<proteus_index_t> &u_l2g = args.array<proteus_index_t>("u_l2g");
 			proteus::pyarray<double> &dV_ref = args.array<double>("dV_ref");
 			proteus::pyarray<proteus_index_t> &elementBoundariesArray = args.array<proteus_index_t>("elementBoundariesArray");
 			proteus::pyarray<proteus_index_t> &elementBoundaryElementsArray = args.array<proteus_index_t>("elementBoundaryElementsArray");
-			// Per-face reference-ELEMENT quadrature points, taken from proteus' own trace tables.
-			// Simplex::calculate(..., isBoundary=true) reads its xi_r argument as reference *element*
-			// coordinates (it forms x = node0 + Jac_0*xi_r), but xB_ref holds reference *boundary*
-			// points (t,0,0) -- passing those directly puts every face's points on the local
-			// node0->node1 edge, i.e. correct only for local face 2. mesh_trial_trace_ref holds the P1
-			// mesh shape functions at (face, quadrature point) and for a triangle those barycentric
-			// functions ARE the reference coordinates (phi_0=1-xi-eta, phi_1=xi, phi_2=eta), so this
-			// is exactly consistent with calculateMapping_elementBoundary's own convention.
-			double xB_ref_faces[nDOF_mesh_trial_element * nQuadraturePoints_elementBoundary * 3];
-			for (int f = 0; f < nDOF_mesh_trial_element; f++)
-				for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
-				{
-					const int fkb = f * nQuadraturePoints_elementBoundary + kb;
-					const double *phi_m = &mesh_trial_trace_ref.data()[fkb * nDOF_mesh_trial_element];
-					xB_ref_faces[fkb * 3 + 0] = phi_m[1];
-					xB_ref_faces[fkb * 3 + 1] = phi_m[2];
-					xB_ref_faces[fkb * 3 + 2] = (nSpace == 3) ? phi_m[3] : 0.0;
-				}
 			typename Geometry::Inputs in;
 			in.nElements = args.scalar<int>("nElements_global");
 			in.l2g = u_l2g.data();
@@ -128,7 +109,9 @@ namespace proteus
 			in.phi_f_nodes = args.array<double>("immersedBoundary_sdf_nodes").data();
 			in.mesh_dof = mesh_dof.data();
 			in.x_ref = x_ref.data();
-			in.xB_ref_faces = xB_ref_faces;
+			// the face quadrature points in reference-ELEMENT coordinates, (face, point, 3), mapped by ADR.py from proteus'
+			// own boundary maps (not xB_ref, which holds them in the face's own coordinates)
+			in.xB_ref_faces = args.array<double>("xB_ref_faces").data();
 			in.dV_ref = dV_ref.data();
 			in.elementBoundaries = elementBoundariesArray.data();
 			in.elementBoundaryElements = elementBoundaryElementsArray.data();
@@ -455,7 +438,6 @@ namespace proteus
 			c.u_dof = args.array<double>("u_dof").data();
 			c.phi_f_nodes = args.array<double>("immersedBoundary_sdf_nodes").data();
 			c.phi_s_nodes = args.array<double>("embeddedBoundary_sdf_nodes").data();
-			c.jump_nodes = args.array<double>("immersedBoundary_solutionJump_nodes").data();
 			c.mesh_l2g = args.array<proteus_index_t>("mesh_l2g").data();
 			c.u_l2g = args.array<proteus_index_t>("u_l2g").data();
 			c.eb_elements = args.array<proteus_index_t>("elementBoundaryElementsArray").data();
@@ -516,43 +498,21 @@ namespace proteus
 						s += u_grad_trial_trace[i * nSpace + I] * normal[I];
 					gp.jv_c[eN_side * nDOF_test_element + i] = s;
 				}
-				// the phase fields: the branch basis on a Gamma_f-cut element, the standard basis elsewhere
+				// the phase fields: the branch basis on a Gamma_f-cut element (at this face point), the standard basis elsewhere
 				const int icaseF = c.immersed ? geom.icaseF(eN) : -2; // -2: no fluid interface in play, single phase
-				double va_grad[nDOF_trial_element * nSpace], vb_grad[nDOF_trial_element * nSpace];
-				double JA[nDOF_trial_element], JB[nDOF_trial_element];
-				std::fill(JA, JA + nDOF_trial_element, 0.0);
-				std::fill(JB, JB + nDOF_trial_element, 0.0);
+				unfitted::BranchBasis<nSpace, nDOF_trial_element> bb;
+				const double *va_grad = bb.va_grad, *vb_grad = bb.vb_grad;
 				if (icaseF == 0)
 				{
-					// the solution-jump lift of this element (assign_jump_side's node pattern), zero unless eN is Gamma_f-cut
-					for (int i = 0; i < nDOF_trial_element; i++)
-					{
-						const double jump_i = c.jump_nodes[c.u_l2g[eN * nDOF_trial_element + i]];
-						if (c.phi_f_nodes[c.u_l2g[eN * nDOF_trial_element + i]] > 0.0)
-							JA[i] = -jump_i;
-						else
-							JB[i] = jump_i;
-					}
 					GfType &gf = geom.gfF(eN);
 					gf.set_boundary_quad(ebN_local_kb);
-					for (int i = 0; i < nDOF_trial_element; i++)
-					{
-						va_grad[i * nSpace + 0] = gf.VA_x(i);
-						va_grad[i * nSpace + 1] = gf.VA_y(i);
-						vb_grad[i * nSpace + 0] = gf.VB_x(i);
-						vb_grad[i * nSpace + 1] = gf.VB_y(i);
-						if constexpr (nSpace == 3)
-						{
-							va_grad[i * nSpace + 2] = gf.VA_z(i);
-							vb_grad[i * nSpace + 2] = gf.VB_z(i);
-						}
-					}
+					bb.load(gf);
 				}
 				else
 					for (int i = 0; i < nDOF_trial_element * nSpace; i++)
 					{
-						va_grad[i] = u_grad_trial_trace[i];
-						vb_grad[i] = u_grad_trial_trace[i];
+						bb.va_grad[i] = u_grad_trial_trace[i];
+						bb.vb_grad[i] = u_grad_trial_trace[i];
 					}
 				// Which phases does this element actually carry?
 				gp.okA = gp.okA && (icaseF == 0 || icaseF == -1 || icaseF == -2);
@@ -577,17 +537,13 @@ namespace proteus
 					ck.gradFromElementDOF(eu, vb_grad, gub);
 					// The ghost penalty must compare the TOTAL branch field (u_a+u_ja / u_b+u_jb) across the shared face, not
 					// the jump-free piece alone, or a genuine prescribed solution jump reads as a spurious normal-derivative
-					// kink between elements. Zero (no-op) unless eN is Gamma_f-cut.
-					double gja[nSpace] = {0., 0.}, gjb[nSpace] = {0., 0.};
-					ck.gradFromElementDOF(JA, va_grad, gja);
-					ck.gradFromElementDOF(JB, vb_grad, gjb);
-					if (icaseF == 0) // flux-jump lift; set_boundary_quad(ebN_local_kb) is current
+					// kink between elements. Both lifts (solution jump and flux jump) come from the geometry; zero unless eN is
+					// Gamma_f-cut.
+					double gja[nSpace] = {}, gjb[nSpace] = {};
+					if (icaseF == 0)
 					{
-						const double J = geom.fluxLift(eN);
-						gja[0] += J * geom.gfF(eN).PSIA_x();
-						gja[1] += J * geom.gfF(eN).PSIA_y();
-						gjb[0] += J * geom.gfF(eN).PSIB_x();
-						gjb[1] += J * geom.gfF(eN).PSIB_y();
+						double uja, ujb;
+						bb.lift(geom.jumpA(eN), geom.jumpB(eN), geom.fluxLift(eN), uja, gja, ujb, gjb);
 					}
 					for (int I = 0; I < nSpace; I++)
 					{
@@ -631,22 +587,14 @@ namespace proteus
 					p.dS = metricTensorDetSqrt * c.dS_ref[kb];
 				const double sign_ne = (eN_side == 0) ? 1.0 : -1.0;
 				const double v_sign = sign_ne;
+				// the two-sided basis of this element at this face point
 				GfType &gf_f = geom.gfF(eN);
 				gf_f.set_boundary_quad(ebN_local_kb);
-				double va[nDOF_trial_element], va_grad[nDOF_trial_element * nSpace], vb[nDOF_trial_element], vb_grad[nDOF_trial_element * nSpace];
+				unfitted::BranchBasis<nSpace, nDOF_trial_element> bb;
+				bb.load(gf_f);
+				const double *va = bb.va, *vb = bb.vb, *va_grad = bb.va_grad, *vb_grad = bb.vb_grad;
 				for (int i = 0; i < nDOF_test_element; i++)
 				{
-					va[i] = gf_f.VA(i);
-					vb[i] = gf_f.VB(i);
-					va_grad[i * nSpace + 0] = gf_f.VA_x(i);
-					va_grad[i * nSpace + 1] = gf_f.VA_y(i);
-					vb_grad[i * nSpace + 0] = gf_f.VB_x(i);
-					vb_grad[i * nSpace + 1] = gf_f.VB_y(i);
-					if constexpr (nSpace == 3)
-					{
-						va_grad[i * nSpace + 2] = gf_f.VA_z(i);
-						vb_grad[i * nSpace + 2] = gf_f.VB_z(i);
-					}
 					double fta = va_grad[i * nSpace + 0] * normal[0] + va_grad[i * nSpace + 1] * normal[1];
 					double ftb = vb_grad[i * nSpace + 0] * normal[0] + vb_grad[i * nSpace + 1] * normal[1];
 					if constexpr (nSpace == 3)
@@ -662,44 +610,15 @@ namespace proteus
 				}
 				if (!withSolution)
 					continue;
-				// Solution-jump lift (branch a is u + JA, branch b is u + JB; same node pattern as assign_jump_side): without it
-				// the face terms see u^h instead of u^h + j_h and are inconsistent when [u] != 0.
-				double ca_s[nDOF_trial_element], cb_s[nDOF_trial_element];
+				// The branch fields with both lifts from the geometry (branch a is u + JA + J psi_a, branch b u + JB + J psi_b):
+				// without them the face terms see u^h instead of u^h + j_h and are inconsistent when [u] != 0. Both lifts are
+				// zero unless eN is Gamma_f-cut.
+				double eu[nDOF_trial_element];
 				for (int i = 0; i < nDOF_trial_element; i++)
-				{
-					ca_s[i] = c.u_dof[c.u_l2g[eN * nDOF_trial_element + i]];
-					cb_s[i] = ca_s[i];
-				}
-				if (geom.icaseF(eN) == 0)
-					for (int i = 0; i < nDOF_trial_element; i++)
-					{
-						const proteus_index_t dof = c.u_l2g[eN * nDOF_trial_element + i];
-						const double jump_i = c.jump_nodes[dof];
-						if (c.phi_f_nodes[dof] > 0.0)
-							ca_s[i] -= jump_i;
-						else
-							cb_s[i] += jump_i;
-					}
-				double ua = 0.0, ub = 0.0, grad_ua[nSpace] = {0., 0.}, grad_ub[nSpace] = {0., 0.};
-				ck.valFromElementDOF(ca_s, va, ua);
-				ck.gradFromElementDOF(ca_s, va_grad, grad_ua);
-				ck.valFromElementDOF(cb_s, vb, ub);
-				ck.gradFromElementDOF(cb_s, vb_grad, grad_ub);
-				if (geom.icaseF(eN) == 0) // flux-jump lift, as for the solution jump
-				{
-					const double J = geom.fluxLift(eN);
-					ua += J * gf_f.PSIA();
-					ub += J * gf_f.PSIB();
-					grad_ua[0] += J * gf_f.PSIA_x();
-					grad_ua[1] += J * gf_f.PSIA_y();
-					grad_ub[0] += J * gf_f.PSIB_x();
-					grad_ub[1] += J * gf_f.PSIB_y();
-					if constexpr (nSpace == 3)
-					{
-						grad_ua[2] += J * gf_f.PSIA_z();
-						grad_ub[2] += J * gf_f.PSIB_z();
-					}
-				}
+					eu[i] = c.u_dof[c.u_l2g[eN * nDOF_trial_element + i]];
+				double ua = 0.0, ub = 0.0, grad_ua[nSpace] = {}, grad_ub[nSpace] = {};
+				bb.liftedFieldA(eu, geom.jumpA(eN), geom.fluxLift(eN), ua, grad_ua);
+				bb.liftedFieldB(eu, geom.jumpB(eN), geom.fluxLift(eN), ub, grad_ub);
 				ua_s[eN_side] = ua;
 				ub_s[eN_side] = ub;
 				double fa = 0.0, fb = 0.0;
@@ -727,13 +646,12 @@ namespace proteus
 		// solid side of Gamma_s -- or the fluid side, tcFluidMode) by an edge moment-fit indicator, exact for integrands of
 		// degree <= nP_edge (flux * v: degree 1 for P1, 3 for P2). The term is  tcSgn * W_branch * (mu_branch grad u_branch . n)
 		// * v_branch  per branch: a one-sided consistency term, unfitted::symmetricConsistency with no adjoint part (s = 0),
-		// local DOFs = the element's. With r (and the nodal coefficients of the two branches cuA, cuB, and the flux-jump
-		// lift) the residual is added, with J the Jacobian block (linear in u_dof through the flux only; JA/JB are fixed
-		// data). r and J are local (nDOF, nDOF * nDOF); either may be null.
+		// local DOFs = the element's. With r the residual is added (the branch fields with both lifts, read from the
+		// geometry), with J the Jacobian block (linear in u_dof through the flux only; the lifts are fixed data). r and J
+		// are local (nDOF, nDOF * nDOF); either may be null.
 		inline void tripleCutEdge(const unfitted::FaceMesh &c, const proteus_index_t eN, const double *element_phi_f, const double *element_phi_s,
 								  const double *element_nodes, const proteus_index_t *elementBoundaries, const bool tcFluidMode,
-								  const bool tcBoundaryOnly, const double tcSgn, const double mua, const double mub,
-								  const double *JA, const double *JB, const double fluxLiftJ, double *r, double *J)
+								  const bool tcBoundaryOnly, const double tcSgn, const double mua, const double mub, double *r, double *J)
 		{
 			constexpr int nD = nDOF_trial_element;
 			bool neg[3] = {element_phi_f[0] < 0.0, element_phi_f[1] < 0.0, element_phi_f[2] < 0.0};
@@ -748,8 +666,10 @@ namespace proteus
 			if (root_i < 0)
 				return;
 			GfType &gf_f_tc = geom.gfF(eN);
-			// Branch coefficients u_i + JA_i / u_i + JB_i: the solution-jump field (JA/JB) is reconstructed through the same
-			// branch basis as everywhere else in this file, so the true branch value is sum (u_i+JA_i) va_i.
+			// Branch coefficients u_i + JA_i / u_i + JB_i: the solution-jump field (JA/JB, from the geometry) is reconstructed
+			// through the same branch basis as everywhere else in this file, so the true branch value is sum (u_i+JA_i) va_i.
+			const double *JA = geom.jumpA(eN), *JB = geom.jumpB(eN);
+			const double fluxLiftJ = geom.fluxLift(eN);
 			double cuA[nD], cuB[nD];
 			if (r)
 				for (int ii = 0; ii < nD; ii++)
@@ -790,24 +710,26 @@ namespace proteus
 					const double Wa = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_a, t);
 					const double Wb = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_b, t);
 					gf_f_tc.set_boundary_quad(ebN_local_kb);
-					double vA[nD], vB[nD], fA[nD], fB[nD];
+					unfitted::BranchBasis<nSpace, nD> bb;
+					bb.load(gf_f_tc);
+					const double *vA = bb.va, *vB = bb.vb;
+					double fA[nD], fB[nD];
 					for (int kk = 0; kk < nD; kk++)
 					{
-						vA[kk] = gf_f_tc.VA(kk);
-						vB[kk] = gf_f_tc.VB(kk);
-						fA[kk] = mua * (gf_f_tc.VA_x(kk) * n_b[0] + gf_f_tc.VA_y(kk) * n_b[1]);
-						fB[kk] = mub * (gf_f_tc.VB_x(kk) * n_b[0] + gf_f_tc.VB_y(kk) * n_b[1]);
+						fA[kk] = mua * (bb.va_grad[kk * nSpace + 0] * n_b[0] + bb.va_grad[kk * nSpace + 1] * n_b[1]);
+						fB[kk] = mub * (bb.vb_grad[kk * nSpace + 0] * n_b[0] + bb.vb_grad[kk * nSpace + 1] * n_b[1]);
 					}
 					double fluxA = 0.0, fluxB = 0.0;
 					if (r)
 					{
+						// the flux summed per node, (u_i + J_i) (grad v_i . n): this order is the reference, kept as it was
 						for (int kk = 0; kk < nD; kk++)
 						{
-							fluxA += cuA[kk] * (gf_f_tc.VA_x(kk) * n_b[0] + gf_f_tc.VA_y(kk) * n_b[1]);
-							fluxB += cuB[kk] * (gf_f_tc.VB_x(kk) * n_b[0] + gf_f_tc.VB_y(kk) * n_b[1]);
+							fluxA += cuA[kk] * (bb.va_grad[kk * nSpace + 0] * n_b[0] + bb.va_grad[kk * nSpace + 1] * n_b[1]);
+							fluxB += cuB[kk] * (bb.vb_grad[kk * nSpace + 0] * n_b[0] + bb.vb_grad[kk * nSpace + 1] * n_b[1]);
 						}
-						fluxA += fluxLiftJ * (gf_f_tc.PSIA_x() * n_b[0] + gf_f_tc.PSIA_y() * n_b[1]);
-						fluxB += fluxLiftJ * (gf_f_tc.PSIB_x() * n_b[0] + gf_f_tc.PSIB_y() * n_b[1]);
+						fluxA += fluxLiftJ * (bb.psi_a_grad[0] * n_b[0] + bb.psi_a_grad[1] * n_b[1]);
+						fluxB += fluxLiftJ * (bb.psi_b_grad[0] * n_b[0] + bb.psi_b_grad[1] * n_b[1]);
 						fluxA *= mua;
 						fluxB *= mub;
 					}
@@ -898,8 +820,8 @@ namespace proteus
 											 proteus::pyarray<double> &immersedBoundary_fluxJumpVector_q,
 											 proteus::pyarray<double> &immersedBoundary_solutionJump_nodes,
 											 double *element_phi_f,
-											 double *JA,
-											 double *JB,
+											 const double *JA,
+											 const double *JB,
 											 const double fluxLiftJ,
 											 double &L2_error,
 											 double &Linfty_error,
@@ -1102,21 +1024,11 @@ namespace proteus
 				const bool solidTerms = embeddedBoundary && (curvedSolid || (gf_s.exact.edge >= 0 && !gf_s.exact.corner));
 				if (embeddedBoundary)
 				{
+					// the unit normal of the planar Gamma_s fit, oriented by the level set's own normal (unused with the curved
+					// fit, which carries its normal in Dn_s)
 					double level_set_normal[nSpace] = {};
-					double sign = 0.0;
-					double norm_exact = 0.0, norm_cut = 0.0;
-					for (int I = 0; I < nSpace && !curvedSolid; I++)
-					{
-						sign += embeddedBoundary_normal_q.data()[eN_k_3d + I] * gf_s.get_normal()[I];
-						level_set_normal[I] = gf_s.get_normal()[I];
-						norm_cut += level_set_normal[I] * level_set_normal[I];
-						norm_exact += embeddedBoundary_normal_q.data()[eN_k_3d + I] * embeddedBoundary_normal_q.data()[eN_k_3d + I];
-					}
-					assert(std::fabs(1.0 - norm_cut) < 1.0e-8);
-					assert(std::fabs(1.0 - norm_exact) < 1.0e-8);
-					if (sign < 0.0)
-						for (int I = 0; I < nSpace; I++)
-							level_set_normal[I] *= -1.0;
+					if (!curvedSolid)
+						unfitted::orientedNormal<nSpace>(gf_s.get_normal(), &embeddedBoundary_normal_q.data()[eN_k_3d], level_set_normal);
 					if (solidTerms)
 					{
 						if (icase_f == 0)
@@ -1187,21 +1099,9 @@ namespace proteus
 				const double ImH_f = rw.ImH_f, H_f = rw.H_f, wA = rw.wA, wB = rw.wB, D_f = rw.D_f;
 				if (immersedBoundary)
 				{
+					// the unit normal of the Gamma_f fit, oriented by the level set's own normal
 					double level_set_normal[nSpace];
-					double sign = 0.0;
-					double norm_exact = 0.0, norm_cut = 0.0;
-					for (int I = 0; I < nSpace; I++)
-					{
-						sign += immersedBoundary_normal_q.data()[eN_k_3d + I] * gf_f.get_normal()[I];
-						level_set_normal[I] = gf_f.get_normal()[I];
-						norm_cut += level_set_normal[I] * level_set_normal[I];
-						norm_exact += immersedBoundary_normal_q.data()[eN_k_3d + I] * immersedBoundary_normal_q.data()[eN_k_3d + I];
-					}
-					assert(std::fabs(1.0 - norm_cut) < 1.0e-8);
-					assert(std::fabs(1.0 - norm_exact) < 1.0e-8);
-					if (sign < 0.0)
-					  for (int I = 0; I < nSpace; I++)
-					    level_set_normal[I] *= -1.0;
+					unfitted::orientedNormal<nSpace>(gf_f.get_normal(), &immersedBoundary_normal_q.data()[eN_k_3d], level_set_normal);
 					// Gamma_f's jump physics only applies in the fluid: on an element that
 					// sits (locally, at this quadrature point) entirely inside the embedded
 					// solid, H_s==0 and D_f alone (gf_f.D, or the raw single-curve fallback
@@ -1592,7 +1492,8 @@ namespace proteus
 			// handled by SCIFEM's two-sided consistency term, which has no counterpart on an exterior edge.
 			const bool tcBoundaryOnly = args.scalar<int>("triplyCut_edgeBoundaryOnly");
 			const double tcSgn = tcFluidMode ? -1.0 : 1.0;
-			const unfitted::FaceMesh tcCtx = makeFaceCtx(args);
+			// what the face terms (triply-cut edge, ghost penalty, SCIFEM) read about the mesh: built once per call
+			const unfitted::FaceMesh fctx = makeFaceCtx(args);
 
 			//
 			// loop over elements to compute volume integrals and load them into element and global residual
@@ -1639,32 +1540,9 @@ namespace proteus
 				const int icase_f = geom.icaseF(eN);
 				// the buried-Gamma_f logic demoted this element: -1 = fluid all Omega^- (mua), +1 = all Omega^+ (mub), 0 = not
 				const int demoted_f = geom.demoted(eN);
-				double JA[nDOF_trial_element];
-				double JB[nDOF_trial_element];
-				std::fill(JA, JA + nDOF_trial_element, 0.0);
-				std::fill(JB, JB + nDOF_trial_element, 0.0);
-				if (icase_f == 0)
-				{
-					// Leveque & Li 1994, Example 1, 2, 3, 4; Ji et. al. 2014
-					// The jump function is, in general, not constant over the cut element, so it
-					// must be evaluated at each node's own coordinates (not once at the cut
-					// barycenter) -- otherwise JA/JB are constant over the element and their
-					// interpolated gradients (grad_uja, grad_ujb) vanish identically.
-					for (int i = 0; i < nDOF_trial_element; i++)
-					{
-						const double jump_i = immersedBoundary_solutionJump_nodes.data()[u_l2g.data()[eN * nDOF_trial_element + i]];
-						if (element_phi_f[i] > 0.0)
-						{
-							JA[i] = -jump_i;
-							JB[i] = 0.0;
-						}
-						else if (element_phi_f[i] <= 0.0)
-						{
-							JA[i] = 0.0;
-							JB[i] = jump_i;
-						}
-					}
-				}
+				// The solution-jump lift of this cell (Leveque & Li 1994, Examples 1-4; Ji et al. 2014), built once by the
+				// geometry from the nodal jumps (see unfitted::solutionJumpLift); zero unless Gamma_f cuts the cell.
+				const double *JA = geom.jumpA(eN), *JB = geom.jumpB(eN);
 				// Prescribed flux jump of this cell for the flux-jump lift (0 if the lift is off), as built by the geometry
 				double fluxLiftJ = (icase_f == 0) ? geom.fluxLift(eN) : 0.0;
 				double L2_elem = 0.0, H1_elem = 0.0;
@@ -1784,8 +1662,8 @@ namespace proteus
 					&& icase_s != -1)
 				{
 					double r_tc[nDOF_trial_element] = {};
-					tripleCutEdge(tcCtx, eN, element_phi_f, element_phi_s, element_nodes, elementBoundariesArray.data(), tcFluidMode,
-								  tcBoundaryOnly, tcSgn, mua, mub, JA, JB, fluxLiftJ, r_tc, nullptr);
+					tripleCutEdge(fctx, eN, element_phi_f, element_phi_s, element_nodes, elementBoundariesArray.data(), tcFluidMode,
+								  tcBoundaryOnly, tcSgn, mua, mub, r_tc, nullptr);
 					for (int jj = 0; jj < nDOF_trial_element; jj++)
 						globalResidual.data()[offset_u + stride_u * u_l2g.data()[eN * nDOF_trial_element + jj]] += r_tc[jj];
 				}
@@ -1794,7 +1672,6 @@ namespace proteus
 			// fluid): gamma_g h_F int_F [[du/dn]] [[dv/dn]], one jump penalty per phase (see ghostPoint) over the local DOFs
 			// of both elements.
 			{
-				const unfitted::FaceMesh fctx = makeFaceCtx(args);
 				constexpr int n2 = 2 * nDOF_test_element;
 				for (const proteus_index_t ebN : geom.cutfemFaces())
 				{
@@ -1832,7 +1709,6 @@ namespace proteus
 			// by the edge Heaviside fit (see the prologue below), which is what makes this exact for
 			// P1 and P2 without splitting the quadrature.
 			{
-				const unfitted::FaceMesh fctx = makeFaceCtx(args);
 				constexpr int n2 = 2 * nDOF_test_element;
 				for (const proteus_index_t ebN : geom.ifemFaces())
 				{
@@ -2315,21 +2191,11 @@ namespace proteus
 				const bool solidTerms = embeddedBoundary && (curvedSolid || (gf_s.exact.edge >= 0 && !gf_s.exact.corner));
 				if (embeddedBoundary)
 				{
+					// the unit normal of the planar Gamma_s fit, oriented by the level set's own normal (unused with the curved
+					// fit, which carries its normal in Dn_s)
 					double level_set_normal[nSpace] = {};
-					double sign = 0.0;
-					double norm_exact = 0.0, norm_cut = 0.0;
-					for (int I = 0; I < nSpace && !curvedSolid; I++)
-					{
-						sign += embeddedBoundary_normal_q.data()[eN_k_3d + I] * gf_s.get_normal()[I];
-						level_set_normal[I] = gf_s.get_normal()[I];
-						norm_cut += level_set_normal[I] * level_set_normal[I];
-						norm_exact += embeddedBoundary_normal_q.data()[eN_k_3d + I] * embeddedBoundary_normal_q.data()[eN_k_3d + I];
-					}
-					assert(std::fabs(1.0 - norm_cut) < 1.0e-8);
-					assert(std::fabs(1.0 - norm_exact) < 1.0e-8);
-					if (sign < 0.0)
-						for (int I = 0; I < nSpace; I++)
-							level_set_normal[I] *= -1.0;
+					if (!curvedSolid)
+						unfitted::orientedNormal<nSpace>(gf_s.get_normal(), &embeddedBoundary_normal_q.data()[eN_k_3d], level_set_normal);
 					if (solidTerms)
 					{
 						if (icase_f == 0)
@@ -2596,7 +2462,8 @@ namespace proteus
 			// handled by SCIFEM's two-sided consistency term, which has no counterpart on an exterior edge.
 			const bool tcBoundaryOnly = args.scalar<int>("triplyCut_edgeBoundaryOnly");
 			const double tcSgn = tcFluidMode ? -1.0 : 1.0;
-			const unfitted::FaceMesh tcCtx = makeFaceCtx(args);
+			// what the face terms (triply-cut edge, ghost penalty, SCIFEM) read about the mesh: built once per call
+			const unfitted::FaceMesh fctx = makeFaceCtx(args);
 			for (proteus_index_t eN = 0; eN < nElements_global; eN++)
 			{
 				// double  elementJacobian_u_u.data()[nDOF_test_element*nDOF_trial_element],element_u[nDOF_trial_element];
@@ -2719,8 +2586,8 @@ namespace proteus
 					&& icase_s != -1)
 				{
 					double J_tc[nDOF_trial_element * nDOF_trial_element] = {};
-					tripleCutEdge(tcCtx, eN, element_phi_f, element_phi_s, element_nodes, elementBoundariesArray.data(), tcFluidMode,
-								  tcBoundaryOnly, tcSgn, mua, mub, nullptr, nullptr, 0.0, nullptr, J_tc);
+					tripleCutEdge(fctx, eN, element_phi_f, element_phi_s, element_nodes, elementBoundariesArray.data(), tcFluidMode,
+								  tcBoundaryOnly, tcSgn, mua, mub, nullptr, J_tc);
 					for (int jj = 0; jj < nDOF_test_element; jj++)
 					{
 						const proteus_index_t eN_jj = eN * nDOF_test_element + jj;
@@ -2735,7 +2602,6 @@ namespace proteus
 			// Jacobian of the ghost penalty assembled in calculateResidual: the same jump penalties, over the local DOFs of both
 			// elements, scattered by the face's CSR offsets (everything is linear in u_dof)
 			{
-				const unfitted::FaceMesh fctx = makeFaceCtx(args);
 				constexpr int n2 = 2 * nDOF_test_element;
 				for (const proteus_index_t ebN : geom.cutfemFaces())
 				{
@@ -2784,7 +2650,6 @@ namespace proteus
 			// d(avg_flux_a)/d(u_dof[s,j]) = 0.5*fta_m[s][j] and d(jump_ua)/d(u_dof[s,j]) =
 			// (+/-)va_m[s][j] -- the same per-dof quantities used for the test index i.
 			{
-				const unfitted::FaceMesh fctx = makeFaceCtx(args);
 				constexpr int n2 = 2 * nDOF_test_element;
 				for (const proteus_index_t ebN : geom.ifemFaces())
 				{
