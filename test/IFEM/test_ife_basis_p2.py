@@ -1,6 +1,6 @@
 """The two-sided P2 IFE basis (proteus/Unfitted.h, IFEBasis::calculate_coefficients_p2), against its definition.
 
-The kernel builds the basis in closed form: branch b minus branch a is phi * l with l linear, and one small linear system
+The kernel builds the basis in closed form, the same code for triangles (6 nodes) and tetrahedra (10): branch b minus branch a is phi * l with l linear, and one small linear system
 per element gives l. These tests know nothing of that. They solve the defining conditions of each basis function as one
 dense least-squares system in the monomial coefficients of the two quadratic branches, in physical coordinates:
 
@@ -131,21 +131,26 @@ def kernel(X, phi, ma, mb, xi):
     return out["va"], out["vb"], out["va_grad"][..., :d], out["vb_grad"][..., :d], out["psi"][..., :1 + d]
 
 
+REGULAR = {2: np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.866]]),
+           3: np.array([[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]])}
+
+
+def nonobtuse(X):
+    """no obtuse angle (2D) or dihedral angle (3D) between faces: g_i.g_j <= 0 for the barycentric gradients. On such a
+    simplex the basis always exists."""
+    d = X.shape[1]
+    G = np.linalg.solve(np.vstack([X.T, np.ones(d + 1)]), np.eye(d + 1))[:, :d]
+    return all(G[i] @ G[j] <= 0.0 for i in range(d + 1) for j in range(i + 1, d + 1))
+
+
 def random_simplex(d, rng):
+    """a random non-obtuse simplex: a perturbed regular one, rotated and scaled"""
     while True:
-        X = rng.normal(size=(d + 1, d))
-        M = (X[1:] - X[0]).T
-        if abs(np.linalg.det(M)) > 0.2 and np.linalg.cond(M) < 20:
+        X = REGULAR[d] + 0.3 * rng.normal(size=(d + 1, d))
+        Q = np.linalg.qr(rng.normal(size=(d, d)))[0]
+        X = rng.uniform(0.2, 3.0) * X @ Q + rng.normal(size=d)
+        if nonobtuse(X):
             return X
-
-
-def angles_ok(X):
-    """no obtuse angle (2D): the basis always exists"""
-    for i in range(3):
-        u, v = X[(i + 1) % 3] - X[i], X[(i + 2) % 3] - X[i]
-        if u @ v < 0.0:
-            return False
-    return True
 
 
 def compare(X, phi, ma, mb, rng, npts=8):
@@ -177,15 +182,14 @@ def compare(X, phi, ma, mb, rng, npts=8):
 CONTRASTS = [(1.0, 5.0), (5.0, 1.0), (1.0, 1.0e3), (1.0e3, 1.0), (1.0e-3, 1.0), (1.0, 1.0)]
 
 
-@pytest.mark.parametrize("d", [2])
+@pytest.mark.parametrize("d", [2, 3])
 @pytest.mark.parametrize("ma,mb", CONTRASTS)
 def test_against_the_conditions_on_random_cuts(d, ma, mb):
+    """random cuts of random non-obtuse simplices: every split (1-2, 2-1; 1-3, 3-1, 2-2) occurs"""
     rng = np.random.default_rng(10 + d)
     done = 0
-    while done < 40:
+    while done < (40 if d == 2 else 25):
         X = random_simplex(d, rng)
-        if d == 2 and not angles_ok(X):
-            continue
         phi = rng.uniform(-1, 1, d + 1)
         if (phi > 0).all() or (phi < 0).all() or np.min(np.abs(phi)) < 1e-3:
             continue
@@ -194,9 +198,9 @@ def test_against_the_conditions_on_random_cuts(d, ma, mb):
         done += 1
 
 
-# interfaces through mesh nodes: a vertex on the plane with the plane cutting the opposite edge, a mid-edge node on the
-# plane, tiny vertex values (either side)
-SPECIAL_2D = [
+# interfaces through mesh nodes: a vertex on the plane with the plane cutting the opposite edge (3D: or an edge on the
+# plane), a mid-edge node on the plane, tiny vertex values (either side), each split
+SPECIAL = {2: [
     [-1.0, 1.0, 0.0],      # through vertex 2
     [-1.0, 1.0, 0.5],      # through the midpoint of edge (0, 1)
     [-1.0, 0.3, 1.0],      # through the midpoint of edge (0, 2)
@@ -204,23 +208,38 @@ SPECIAL_2D = [
     [-1.0e-12, -1.0, 1.0], # vertex 0 a hair negative
     [-1.0, 1.0, 1.0],      # one negative vertex
     [1.0, -1.0, -1.0],     # one positive vertex
-]
+], 3: [
+    [-1.0, 1.0, 0.5, 0.0],        # through vertex 3, cutting edges (0,1) and (0,2)
+    [-1.0, 1.0, 0.0, 0.0],        # through edge (2,3), cutting edge (0,1)
+    [-1.0, 1.0, 0.5, 0.7],        # through the midpoint of edge (0,1)
+    [-1.0, 0.3, 0.5, 1.0],        # through the midpoint of edge (0,3)
+    [-1.0, 1.0, 0.3, 1.0],        # through the midpoints of edges (0,1) and (0,3)
+    [-0.6, -0.4, 0.5, 0.8],       # 2-2 split
+    [-0.4, 0.6, -0.5, 0.8],       # 2-2 split, the other pairing
+    [1.0e-12, -1.0, 1.0, 0.5],    # vertex 0 a hair positive
+    [-1.0e-12, -1.0, 1.0, 0.5],   # vertex 0 a hair negative
+    [-1.0, 1.0, 1.0, 1.0],        # one negative vertex
+    [1.0, -1.0, -1.0, -1.0],      # one positive vertex
+]}
+NODE_CASES = [(d, p) for d in (2, 3) for p in SPECIAL[d]]
+XNODE = {2: np.array([[0.0, 0.0], [1.0, 0.1], [0.2, 0.9]]),
+         3: np.array([[0.0, 0.0, 0.0], [1.0, 0.1, 0.05], [0.1, 0.9, -0.05], [0.05, 0.1, 1.0]])}
 
 
-@pytest.mark.parametrize("phi", SPECIAL_2D, ids=[str(p) for p in SPECIAL_2D])
+@pytest.mark.parametrize("d,phi", NODE_CASES, ids=["%dd%s" % (d, p) for d, p in NODE_CASES])
 @pytest.mark.parametrize("ma,mb", [(1.0, 5.0), (1.0, 1.0e3)])
-def test_interface_through_mesh_nodes(phi, ma, mb):
+def test_interface_through_mesh_nodes(d, phi, ma, mb):
     rng = np.random.default_rng(3)
-    X = np.array([[0.0, 0.0], [1.0, 0.1], [0.2, 0.9]])
-    assert compare(X, np.array(phi), ma, mb, rng) < 1e-9
+    assert compare(XNODE[d], np.array(phi), ma, mb, rng) < 1e-9
 
 
-def test_partition_of_unity():
+@pytest.mark.parametrize("d", [2, 3])
+def test_partition_of_unity(d):
     """the constant 1 is in the IFE space, so the basis functions sum to 1 on both branches"""
     rng = np.random.default_rng(4)
-    X = np.array([[0.0, 0.0], [1.0, 0.1], [0.2, 0.9]])
-    for phi in ([-1.0, 1.0, 0.4], [0.5, -1.0, 0.7], [-0.2, -0.3, 1.0]):
-        xi = rng.dirichlet(np.ones(3), size=10)[:, 1:]
+    X = XNODE[d]
+    for phi in (SPECIAL[d][0], SPECIAL[d][4], [-0.2, -0.3] + [1.0] * (d - 1)):
+        xi = rng.dirichlet(np.ones(d + 1), size=10)[:, 1:]
         va, vb, ga, gb, _ = kernel(X, np.array(phi), 1.0, 7.0, xi)
         assert np.allclose(va.sum(1), 1.0, atol=1e-13) and np.allclose(vb.sum(1), 1.0, atol=1e-13)
         assert np.allclose(ga.sum(1), 0.0, atol=1e-12) and np.allclose(gb.sum(1), 0.0, atol=1e-12)
@@ -289,25 +308,31 @@ def test_against_the_old_2d_solve(ma, mb):
         done += 1
 
 
-def test_relabelling_the_vertices_gives_the_same_functions():
+RELABEL = {2: [[-0.7, 0.4, 0.9]], 3: [[-0.7, 0.4, 0.9, 0.3], [-0.6, -0.4, 0.5, 0.8], [0.6, -0.4, -0.5, -0.8]]}
+
+
+@pytest.mark.parametrize("d,phi", [(d, p) for d in (2, 3) for p in RELABEL[d]])
+def test_relabelling_the_vertices_gives_the_same_functions(d, phi):
     """every vertex order (both orientations) gives the same basis function of each node, and the same lift"""
     rng = np.random.default_rng(6)
-    X = np.array([[0.0, 0.0], [1.0, 0.1], [0.2, 0.9]])
-    phi = np.array([-0.7, 0.4, 0.9])
-    lam = rng.dirichlet(np.ones(3), size=6)
+    X, phi = XNODE[d], np.array(phi)
+    n, N = d + 1, len(EDGES[d]) + d + 1
+    lam = rng.dirichlet(np.ones(n), size=6)
     x = lam @ X
-    E = EDGES[2]
+    E = EDGES[d]
     ref = None
-    for perm in itertools.permutations(range(3)):
+    for perm in itertools.permutations(range(n)):
         Xp, phip = X[list(perm)], phi[list(perm)]
         # node of the relabelled element -> node of the original: vertices by perm, edges by their end vertices
-        node = list(perm) + [3 + E.index(tuple(sorted((perm[a], perm[b])))) for a, b in E]
+        node = list(perm) + [n + E.index(tuple(sorted((perm[a], perm[b])))) for a, b in E]
         xi = np.array([np.linalg.solve((Xp[1:] - Xp[0]).T, p - Xp[0]) for p in x])
         va, vb, ga, gb, lift = kernel(Xp, phip, 1.0, 9.0, xi)
-        cur = np.zeros((6, len(x), 2))
-        for k in range(6):
+        cur = np.zeros((N, len(x), 2 + 2 * d))
+        for k in range(N):
             cur[node[k], :, 0] = va[:, k]
             cur[node[k], :, 1] = vb[:, k]
+            cur[node[k], :, 2:2 + d] = ga[:, k]
+            cur[node[k], :, 2 + d:] = gb[:, k]
         if ref is None:
             ref, ref_lift = cur, lift
         else:
@@ -315,31 +340,46 @@ def test_relabelling_the_vertices_gives_the_same_functions():
             assert np.max(np.abs(lift - ref_lift)) < 1e-12, perm
 
 
-@pytest.mark.parametrize("phi", [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [0.0, -1.0, -1.0]])
-def test_touching_cell_gets_the_ordinary_basis(phi):
-    """the interface along an edge or through a vertex only: the ordinary P2 basis on both branches and no lift"""
-    X = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
-    nodes = np.zeros((6, 3))
-    nodes[:, :2] = p2_nodes(X)
-    phiN = np.array(phi + [0.5 * (phi[a] + phi[b]) for a, b in EDGES[2]])
-    xi = np.array([[0.2, 0.3, 0.0], [0.6, 0.1, 0.0]])
-    out = cutclip.ifem_basis_2d(nodes, phiN, xi, 1.0, 5.0)
+TOUCH = {2: [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 1.0], [0.0, -1.0, -1.0]],
+         3: [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, -1.0, -1.0],
+             [0.0, 1.0, 1.0, 1.0], [0.0, -1.0, -1.0, -1.0]]}
+
+
+@pytest.mark.parametrize("d,phi", [(d, p) for d in (2, 3) for p in TOUCH[d]])
+def test_touching_cell_gets_the_ordinary_basis(d, phi):
+    """the interface along a face (3D), an edge or through a vertex only: the ordinary P2 basis on both branches and no
+    lift"""
+    X = np.vstack([np.zeros(d), np.eye(d)])
+    N = len(EDGES[d]) + d + 1
+    nodes = np.zeros((N, 3))
+    nodes[:, :d] = p2_nodes(X)
+    phiN = np.array(phi + [0.5 * (phi[a] + phi[b]) for a, b in EDGES[d]])
+    xi = np.zeros((2, 3))
+    xi[0, :d], xi[1, :d] = 0.15 + 0.05 * np.arange(d), 0.3 - 0.1 * np.arange(d)
+    out = binding(d)(nodes, phiN, xi, 1.0, 5.0)
     if out["icase"] != 0:
         return  # classified as uncut: the kernel never asks for the basis
-    lam = np.column_stack([1 - xi[:, 0] - xi[:, 1], xi[:, 0], xi[:, 1]])
-    std = np.column_stack([lam[:, k] * (2 * lam[:, k] - 1) for k in range(3)] + [4 * lam[:, a] * lam[:, b] for a, b in EDGES[2]])
+    lam = np.column_stack([1 - xi[:, :d].sum(1)] + [xi[:, i] for i in range(d)])
+    std = np.column_stack([lam[:, k] * (2 * lam[:, k] - 1) for k in range(d + 1)] +
+                          [4 * lam[:, a] * lam[:, b] for a, b in EDGES[d]])
     assert np.allclose(out["va"], std, atol=1e-14) and np.allclose(out["vb"], std, atol=1e-14)
     assert np.all(out["psi"] == 0.0)
 
 
-def singular_contrast():
-    """an obtuse triangle, a cut and the contrast ma/mb (mb = 1) at which the P2 conditions are singular"""
-    X = np.array([[0.0, 0.0], [-0.02, -2.12], [0.56, -0.38]])  # obtuse at vertex 2 (found by a scan; singular near 0.0118)
-    phi = np.array([0.66, -0.18, 0.1])
+# an obtuse simplex and a cut with a contrast ma/mb (mb = 1) at which the P2 conditions are singular (found by a scan
+# of the determinant of the kernel's matrix; the test finds the contrast again with the oracle): near 0.0118 and 1.315
+SINGULAR = {2: (np.array([[0.0, 0.0], [-0.02, -2.12], [0.56, -0.38]]), np.array([0.66, -0.18, 0.1])),
+            3: (np.array([[0.0, 0.0, 0.0], [2.0, 0.2, -1.8], [-3.4, 3.8, -0.7], [-3.3, 1.9, 1.4]]),
+                np.array([-0.26, -0.62, 0.73, 0.58]))}
+
+
+def singular_contrast(d):
+    """the contrast ma/mb (mb = 1) at which the oracle's system loses rank, for the case SINGULAR[d]"""
+    X, phi = SINGULAR[d]
 
     def residual(r):
-        # smallest singular value of the oracle's system, which loses rank where the basis does not exist
-        d, m = 2, 6
+        # smallest singular value of the oracle's system (rows normalised), which loses rank where the basis does not exist
+        m = 1 + d + d * (d + 1) // 2
         g, _ = plane(X, phi)
         n = g / np.linalg.norm(g)
         rows = []
@@ -356,11 +396,15 @@ def singular_contrast():
             rows.append(np.concatenate([-r * gn, gn]))
         hn = monomial_hessians(d) @ n @ n
         rows.append(np.concatenate([-r * hn, hn]))
-        return np.linalg.svd(np.array(rows), compute_uv=False)[-1]
+        A = np.array(rows)
+        A /= np.linalg.norm(A, axis=1)[:, None]  # scale-free: the flux rows would otherwise shrink with r
+        return np.linalg.svd(A, compute_uv=False)[-1]
 
-    r = np.logspace(-3, 0, 601)
+    r = np.logspace(-3, 1, 801)
     s = np.array([residual(ri) for ri in r])
-    i = int(np.argmin(s))
+    # the deepest interior local minimum (the measure can also slope down toward an end of the range)
+    interior = [k for k in range(1, len(r) - 1) if s[k] < s[k - 1] and s[k] < s[k + 1]]
+    i = min(interior, key=lambda k: s[k])
     lo, hi = r[max(i - 1, 0)], r[min(i + 1, len(r) - 1)]
     for _ in range(200):  # golden-section on the smallest singular value
         a, b = lo + 0.382 * (hi - lo), lo + 0.618 * (hi - lo)
@@ -371,12 +415,15 @@ def singular_contrast():
     return X, phi, 0.5 * (lo + hi), s[i]
 
 
-def test_singular_basis_stops_with_a_message():
-    X, phi, r, smin = singular_contrast()
+@pytest.mark.parametrize("d", [2, 3])
+def test_singular_basis_stops_with_a_message(d):
+    X, phi, r, smin = singular_contrast(d)
+    assert not nonobtuse(X)
     assert smin < 1e-3  # this cut does have a singular contrast
     rng = np.random.default_rng(10)
-    xi = rng.dirichlet(np.ones(3), size=2)[:, 1:]
-    with pytest.raises(RuntimeError, match="P2 IFE basis does not exist on this triangle"):
+    xi = rng.dirichlet(np.ones(d + 1), size=2)[:, 1:]
+    shape = "triangle" if d == 2 else "tetrahedron"
+    with pytest.raises(RuntimeError, match="P2 IFE basis does not exist on this " + shape):
         kernel(X, phi, r, 1.0, xi)
     # well away from it the basis exists and satisfies its conditions
     assert compare(X, phi, 2.0 * r, 1.0, rng) < 1e-8
