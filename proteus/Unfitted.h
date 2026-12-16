@@ -1031,8 +1031,8 @@ namespace proteus
     //
     // For every element: how the solid level set (phi_s, Gamma_s) and the fluid-interface level set (phi_f, Gamma_f) cut
     // it (icase: +1 uncut with phi > 0, -1 uncut with phi < 0, 0 cut), the moment fits of H/1-H/D (and the two-sided
-    // IFE basis for Gamma_f, and for the curved solid the quadric fits), the composite fits of an element cut by both
-    // (2D), the flux-jump lift amplitude, whether the element carries any fluid, and the interior faces the ghost
+    // IFE basis for Gamma_f, and for the curved solid the quadric fits), the composite weights of an element cut by both
+    // (tabulated at the quadrature points), the flux-jump lift amplitude, whether the element carries any fluid, and the interior faces the ghost
     // penalty and the SCIFEM terms are integrated on. None of it depends on the solution.
     //
     // Storage is for cut elements only: an uncut element has only its icase (and a per-element slot index), and reads
@@ -1046,7 +1046,7 @@ namespace proteus
     class CutGeometry
     {
     public:
-      static constexpr int nCompMon = (nP_fit + 1) * (nP_fit + 2) / 2; // monomials up to degree nP_fit
+      static constexpr int nCompMon = (nP_fit + 1) * (nP_fit + 2) / 2; // 2D monomials up to degree nP_fit
       static constexpr int pOrder = (nDOF == nSpace + 1) ? 1 : ((nDOF == (nSpace + 1) * (nSpace + 2) / 2) ? 2 : 0);
 
       // Everything prepare() reads, as plain pointers. Arrays are indexed as in the ADR arguments.
@@ -1080,12 +1080,17 @@ namespace proteus
       inline GfS &gfS(proteus_index_t eN) { return (slot_s_[eN] >= 0 && !curved_) ? gf_s_[slot_s_[eN]] : (icase_s_[eN] > 0 ? gf_s_pos_ : gf_s_neg_); }
       inline GfF &gfF(proteus_index_t eN) { return slot_f_[eN] >= 0 ? gf_f_[slot_f_[eN]] : (icase_f_[eN] > 0 ? gf_f_pos_ : gf_f_neg_); }
       inline cutquadric::SolidFit &cfS(proteus_index_t eN) { return slot_s_[eN] >= 0 ? cf_s_[slot_s_[eN]] : (icase_s_[eN] > 0 ? cf_pos_ : cf_neg_); }
-      // composite fits of an element cut by both level sets (null where not valid)
-      inline const double *compA(proteus_index_t eN) const { return comp_valid_[eN] ? &comp_A_[(std::size_t)comp_slot_[eN] * nCompMon] : nullptr; }
-      inline const double *compB(proteus_index_t eN) const { return comp_valid_[eN] ? &comp_B_[(std::size_t)comp_slot_[eN] * nCompMon] : nullptr; }
-      inline const double *compDA(proteus_index_t eN) const { return comp_valid_[eN] ? &comp_DA_[(std::size_t)comp_slot_[eN] * nCompMon] : nullptr; }
-      inline const double *compDB(proteus_index_t eN) const { return comp_valid_[eN] ? &comp_DB_[(std::size_t)comp_slot_[eN] * nCompMon] : nullptr; }
-      inline const double *compDFa(proteus_index_t eN) const { return comp_DF_valid_[eN] ? &comp_DFa_[(std::size_t)comp_slot_[eN] * nCompMon] : nullptr; }
+      // The composite weights of an element cut by both level sets, at its quadrature points: the fits of the regions
+      // A = {phi_s > 0, phi_f < 0} and B = {phi_s > 0, phi_f > 0}, of the two pieces of Gamma_s (bordering A, bordering
+      // B), and of the part of Gamma_f in the fluid. They are polynomials fitted once per element by composite_setup and
+      // tabulated there, so the element loop reads numbers and never evaluates a fit. compRegions(eN)[k] holds the first
+      // four at point k, compDf(eN)[k] the last; null where the element is not cut by both or the fit failed.
+      struct CompositeQ
+      {
+        double wA, wB, DsA, DsB;
+      };
+      inline const CompositeQ *compRegions(proteus_index_t eN) const { return comp_valid_[eN] ? &comp_q_[(std::size_t)comp_slot_[eN] * nQ] : nullptr; }
+      inline const double *compDf(proteus_index_t eN) const { return comp_DF_valid_[eN] ? &comp_df_q_[(std::size_t)comp_slot_[eN] * nQ] : nullptr; }
       // amplitude of the flux-jump lift J*psi on a Gamma_f-cut cell: the per-cell J_f minus the flux jump the
       // solution-jump lift already carries (nonzero only when the solution jump varies over the cell); 0 elsewhere
       inline double fluxLift(proteus_index_t eN) const { return slot_f_[eN] >= 0 ? flux_lift_[slot_f_[eN]] : 0.0; }
@@ -1123,7 +1128,8 @@ namespace proteus
         flux_lift_.clear();
         jump_a_.clear();
         jump_b_.clear();
-        comp_A_.clear(); comp_B_.clear(); comp_DA_.clear(); comp_DB_.clear(); comp_DFm_.clear(); comp_DFa_.clear();
+        comp_q_.clear();
+        comp_df_q_.clear();
         std::vector<proteus_index_t> cutfem, ifem;
         // canonical objects an uncut element reads (an uncut cell's fits are the constants 1 or 0; D and the normal
         // are never used there)
@@ -1199,7 +1205,7 @@ namespace proteus
           // --- an element cut by both: composite fits per intersected region (2D only)
           int demoted = 0;
           if (icase_s == 0 && icase_f == 0 && nSpace == 2)
-            demoted = composite_setup(eN, phi_s, phi_f, nodes);
+            demoted = composite_setup(eN, phi_s, phi_f, nodes, in.x_ref);
           demoted_[eN] = (signed char)demoted;
           if (icase_f == 0)
           {
@@ -1253,11 +1259,8 @@ namespace proteus
               }
               gf.set_quad(k);
               double D_f = gf.D(0., 0.);
-              if (compDFa(eN) != nullptr)
-              {
-                const double xr = in.x_ref[k * 3 + 0], yr = in.x_ref[k * 3 + 1];
-                D_f = equivalent_polynomials::composite::evaluate<nP_fit>(compDFa(eN), xr, yr);
-              }
+              if (compDf(eN) != nullptr)
+                D_f = compDf(eN)[k];
               if (demoted != 0)
                 D_f = 0.0;
               act = (H_s != 0.0 || D_s != 0.0 || D_f != 0.0);
@@ -1295,7 +1298,8 @@ namespace proteus
       std::vector<double> flux_lift_;
       std::vector<double> jump_a_, jump_b_; // nDOF per Gamma_f-cut cell, in slot_f_ order
       const double zeros_[nDOF] = {};
-      std::vector<double> comp_A_, comp_B_, comp_DA_, comp_DB_, comp_DFm_, comp_DFa_;
+      std::vector<CompositeQ> comp_q_; // nQ per element cut by both, in comp_slot_ order
+      std::vector<double> comp_df_q_;  // nQ per element cut by both
       GfS gf_s_pos_, gf_s_neg_;
       GfF gf_f_pos_, gf_f_neg_;
       cutquadric::SolidFit cf_pos_, cf_neg_;
@@ -1369,7 +1373,7 @@ namespace proteus
       // polynomial per intersected region instead. Returns the demotion (-1/+1) when the fluid interface lies entirely
       // inside the solid and the fluid is undivided (the empty region then gets exactly zero), else 0 with the
       // composite fits stored.
-      inline int composite_setup(proteus_index_t eN, const double *phi_s, const double *phi_f, const double *nodes)
+      inline int composite_setup(proteus_index_t eN, const double *phi_s, const double *phi_f, const double *nodes, const double *x_ref)
       {
         if constexpr (nSpace == 2)
         {
@@ -1393,25 +1397,36 @@ namespace proteus
             return -1; // fluid is all Omega^- (mua side)
           if (areaA <= areaTol && areaB > areaTol)
             return 1; // fluid is all Omega^+ (mub side)
-          const int slot = (int)(comp_A_.size() / nCompMon);
-          comp_slot_[eN] = slot;
-          comp_A_.resize((std::size_t)(slot + 1) * nCompMon, 0.0);
-          comp_B_.resize((std::size_t)(slot + 1) * nCompMon, 0.0);
-          comp_DA_.resize((std::size_t)(slot + 1) * nCompMon, 0.0);
-          comp_DB_.resize((std::size_t)(slot + 1) * nCompMon, 0.0);
-          comp_DFm_.resize((std::size_t)(slot + 1) * nCompMon, 0.0);
-          comp_DFa_.resize((std::size_t)(slot + 1) * nCompMon, 0.0);
+          double cA[nCompMon] = {}, cB[nCompMon] = {}, cDA[nCompMon] = {}, cDB[nCompMon] = {}, cDFm[nCompMon] = {}, cDFa[nCompMon] = {};
           const double nodes2[6] = {nodes[0], nodes[1], nodes[3], nodes[4], nodes[6], nodes[7]};
-          const std::size_t o = (std::size_t)slot * nCompMon;
-          comp_valid_[eN] = (equivalent_polynomials::composite::weights<nP_fit>(phi_s3, phi_f3, &comp_A_[o], &comp_B_[o]) &&
-                             equivalent_polynomials::composite::dirac_weights<nP_fit>(phi_s3, phi_f3, nodes2, &comp_DA_[o], &comp_DB_[o]))
-                                ? 1 : 0;
-          // Gamma_f's own Dirac measure, split by Gamma_s's sign: comp_DFa is the part of Gamma_f's chord still inside
-          // the active fluid, the only part any Gamma_f Dirac-delta term (the prescribed flux jump) should see here.
-          comp_DF_valid_[eN] = equivalent_polynomials::composite::edge_weights<nP_fit>(phi_f3, phi_s3, nodes2, &comp_DFm_[o], &comp_DFa_[o]) ? 1 : 0;
+          const bool regionsOk = equivalent_polynomials::composite::weights<nP_fit>(phi_s3, phi_f3, cA, cB) &&
+                                 equivalent_polynomials::composite::dirac_weights<nP_fit>(phi_s3, phi_f3, nodes2, cDA, cDB);
+          // Gamma_f's own Dirac measure, split by Gamma_s's sign: cDFa is the part of Gamma_f's chord still inside the
+          // active fluid, the only part any Gamma_f Dirac-delta term (the prescribed flux jump) should see here.
+          const bool dfOk = equivalent_polynomials::composite::edge_weights<nP_fit>(phi_f3, phi_s3, nodes2, cDFm, cDFa);
+          auto at = [&](const double *c, int k) { return equivalent_polynomials::composite::evaluate<nP_fit>(c, x_ref[k * 3 + 0], x_ref[k * 3 + 1]); };
+          store_composite(eN, regionsOk, dfOk, [&](int k) { return CompositeQ{at(cA, k), at(cB, k), at(cDA, k), at(cDB, k)}; },
+                          [&](int k) { return at(cDFa, k); });
         }
-        (void)eN; (void)phi_s; (void)phi_f; (void)nodes;
+        (void)eN; (void)phi_s; (void)phi_f; (void)nodes; (void)x_ref;
         return 0;
+      }
+
+      // Give element eN a composite slot and tabulate its weights at the nQ quadrature points: regions(k) -> CompositeQ,
+      // df(k) -> the Gamma_f-in-fluid Dirac. A part whose fit failed is marked invalid (its accessor returns null and the
+      // element falls back to the single-cut products).
+      template <class Regions, class Df>
+      inline void store_composite(proteus_index_t eN, const bool regionsOk, const bool dfOk, Regions regions, Df df)
+      {
+        const int slot = (int)(comp_q_.size() / nQ);
+        comp_slot_[eN] = slot;
+        comp_valid_[eN] = regionsOk ? 1 : 0;
+        comp_DF_valid_[eN] = dfOk ? 1 : 0;
+        for (int k = 0; k < nQ; k++)
+        {
+          comp_q_.push_back(regionsOk ? regions(k) : CompositeQ{0., 0., 0., 0.});
+          comp_df_q_.push_back(dfOk ? df(k) : 0.0);
+        }
       }
 
       // Amplitude of the flux-jump lift of a Gamma_f-cut cell. j_h carries the flux jump
@@ -1640,7 +1655,7 @@ namespace proteus
       int branches = 0;
 
       template <class Geom>
-      inline void evaluate(Geom &geom, const proteus_index_t eN, const int k, const double *x_ref, const bool curvedSolid)
+      inline void evaluate(Geom &geom, const proteus_index_t eN, const int k, const bool curvedSolid)
       {
         auto &gf_s = geom.gfS(eN);
         auto &gf_f = geom.gfF(eN);
@@ -1662,11 +1677,10 @@ namespace proteus
           D_s_a = (demoted_f < 0) ? D_s : 0.0;
           D_s_b = (demoted_f < 0) ? 0.0 : D_s;
         }
-        else if (geom.compDA(eN) != nullptr)
+        else if (const auto *c = geom.compRegions(eN))
         {
-          const double xr_d = x_ref[k * 3 + 0], yr_d = x_ref[k * 3 + 1];
-          D_s_a = equivalent_polynomials::composite::evaluate<nP_fit>(geom.compDA(eN), xr_d, yr_d);
-          D_s_b = equivalent_polynomials::composite::evaluate<nP_fit>(geom.compDB(eN), xr_d, yr_d);
+          D_s_a = c[k].DsA;
+          D_s_b = c[k].DsB;
         }
         ImH_f = gf_f.ImH(0., 0.);
         H_f = gf_f.H(0., 0.);
@@ -1680,20 +1694,18 @@ namespace proteus
           wA = (demoted_f < 0) ? H_s : 0.0;
           wB = (demoted_f < 0) ? 0.0 : H_s;
         }
-        else if (geom.compA(eN) != nullptr)
+        else if (const auto *c = geom.compRegions(eN))
         {
-          const double xr = x_ref[k * 3 + 0], yr = x_ref[k * 3 + 1];
-          wA = equivalent_polynomials::composite::evaluate<nP_fit>(geom.compA(eN), xr, yr);
-          wB = equivalent_polynomials::composite::evaluate<nP_fit>(geom.compB(eN), xr, yr);
+          wA = c[k].wA;
+          wB = c[k].wB;
         }
         D_f = gf_f.D(0., 0.);
-        if (geom.compDFa(eN) != nullptr)
+        if (const double *df = geom.compDf(eN))
         {
           // Gamma_f's own Dirac measure, restricted to the part still inside the active fluid domain -- the plain,
           // single-curve gf_f.D(0.,0.) double-counts whatever part of Gamma_f's chord falls inside Gamma_s's masked-out
           // solid on a triply-cut element.
-          const double xr_f = x_ref[k * 3 + 0], yr_f = x_ref[k * 3 + 1];
-          D_f = equivalent_polynomials::composite::evaluate<nP_fit>(geom.compDFa(eN), xr_f, yr_f);
+          D_f = df[k];
         }
         // A demoted element's Gamma_f lies entirely inside the solid: no part of it borders fluid, so the flux-jump
         // load must vanish exactly there (any fit would leave a spurious source).

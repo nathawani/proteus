@@ -82,7 +82,6 @@ namespace proteus
 		// recomputeIFEMGeometry / invalidateIFEMGeometry on the Python side). Storage is for cut elements only.
 		// the 2D moment fit on a cut triangular face of a tetrahedron (3D SCIFEM); unused in 2D
 		equivalent_polynomials::Simplex<2, 3, nP_edge, nQuadraturePoints_elementBoundary, 1, false> face_gf;
-		static const int nCompMon = (nP_fit + 1) * (nP_fit + 2) / 2; // monomials up to degree nP_fit
 		using Geometry = unfitted::CutGeometry<GfType, GfTypeS, nSpace, nDOF_trial_element, nQuadraturePoints_element,
 											   nDOF_mesh_trial_element, nQuadraturePoints_elementBoundary, nP_fit>;
 		Geometry geom;
@@ -1010,7 +1009,7 @@ namespace proteus
 				}
 				// the weights of the regions at this quadrature point (see unfitted::RegionWeights)
 				unfitted::RegionWeights<nSpace, nP_fit> rw;
-				rw.evaluate(geom, eN, k, x_ref.data(), curvedSolid);
+				rw.evaluate(geom, eN, k, curvedSolid);
 				const double H_s = rw.H_s, D_s = rw.D_s, D_s_a = rw.D_s_a, D_s_b = rw.D_s_b;
 				const double *Dn_s = rw.Dn_s;
 				// Test functions without the quadrature weight, for the penalty kernels (Petrov-Galerkin tests with the
@@ -1116,7 +1115,7 @@ namespace proteus
 					// product of two fits), so H_s is applied only to the single-curve D_f.
 					const double jump_flux = fluxJumpValue(immersedBoundary_fluxJump_q.data()[eN_k],
 														   &immersedBoundary_fluxJumpVector_q.data()[eN_k_3d], level_set_normal);
-					const double D_f_load = (geom.compDFa(eN) != nullptr) ? D_f : D_f * H_s;
+					const double D_f_load = (geom.compDf(eN) != nullptr) ? D_f : D_f * H_s;
 					if (icase_f == 0)
 					{
 						// Flux-jump load int_Gamma_f J_f v: D_f times the IFE test function, NOT weighted by
@@ -2178,7 +2177,7 @@ namespace proteus
 				dr = 0.0;
 				// the weights of the regions at this quadrature point (see unfitted::RegionWeights)
 				unfitted::RegionWeights<nSpace, nP_fit> rw;
-				rw.evaluate(geom, eN, k, x_ref.data(), curvedSolid);
+				rw.evaluate(geom, eN, k, curvedSolid);
 				const double H_s = rw.H_s, D_s = rw.D_s, D_s_a = rw.D_s_a, D_s_b = rw.D_s_b;
 				const double *Dn_s = rw.Dn_s;
 				// Test functions without the quadrature weight (Petrov-Galerkin tests with the ordinary hats), and the
