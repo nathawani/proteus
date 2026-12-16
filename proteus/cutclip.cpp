@@ -132,6 +132,38 @@ static py::dict ifemBasis(const Arr &nodes, const Arr &phi, const Arr &pts, doub
   return out;
 }
 
+// The composite weights of a tetrahedron cut by both level sets, as the ADR kernel tabulates them (unfitted::compositeTet):
+// nodes (4, 3), phi_s and phi_f (4,), reference points pts (n, 3), fit degree k (3 or 4). Returns a dict with the demotion
+// and, when not demoted, wA, wB, DsA, DsB, Df at the points.
+static py::dict compositeTet(const Arr &nodes, const Arr &phi_s, const Arr &phi_f, const Arr &pts, int k)
+{
+  if (nodes.ndim() != 2 || nodes.shape(0) != 4 || nodes.shape(1) != 3 || phi_s.size() != 4 || phi_f.size() != 4 ||
+      pts.ndim() != 2 || pts.shape(1) != 3)
+    throw std::invalid_argument("composite_tet: nodes (4,3), phi_s (4,), phi_f (4,), pts (n,3)");
+  const int n = (int)pts.shape(0);
+  std::vector<double> wA(n), wB(n), DsA(n), DsB(n), Df(n);
+  bool ok = false;
+  int demoted = 0;
+  if (k == 3)
+    demoted = proteus::unfitted::compositeTet<3>(phi_s.data(), phi_f.data(), nodes.data(), pts.data(), n, wA.data(), wB.data(),
+                                                 DsA.data(), DsB.data(), Df.data(), ok);
+  else if (k == 4)
+    demoted = proteus::unfitted::compositeTet<4>(phi_s.data(), phi_f.data(), nodes.data(), pts.data(), n, wA.data(), wB.data(),
+                                                 DsA.data(), DsB.data(), Df.data(), ok);
+  else
+    throw std::invalid_argument("composite_tet: k must be 3 or 4 (the kernel's nP_fit)");
+  py::dict out;
+  out["ok"] = ok;
+  out["demoted"] = demoted;
+  auto arr = [](const std::vector<double> &v) { return py::array_t<double>((py::ssize_t)v.size(), v.data()); };
+  out["wA"] = arr(wA);
+  out["wB"] = arr(wB);
+  out["DsA"] = arr(DsA);
+  out["DsB"] = arr(DsB);
+  out["Df"] = arr(Df);
+  return out;
+}
+
 PYBIND11_MODULE(cutclip, m)
 {
   m.doc() = "Exact planar clipping of a tetrahedron/triangle and its polynomial moments (C44 oracle)";
@@ -157,5 +189,6 @@ PYBIND11_MODULE(cutclip, m)
   });
   m.def("ifem_basis_2d", &ifemBasis<2>, py::arg("nodes"), py::arg("phi"), py::arg("pts"), py::arg("ma"), py::arg("mb"));
   m.def("ifem_basis_3d", &ifemBasis<3>, py::arg("nodes"), py::arg("phi"), py::arg("pts"), py::arg("ma"), py::arg("mb"));
+  m.def("composite_tet", &compositeTet, py::arg("nodes"), py::arg("phi_s"), py::arg("phi_f"), py::arg("pts"), py::arg("k") = 3);
   m.def("monomials", [](int degree) { return monomialIndex(degree); });
 }

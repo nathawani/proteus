@@ -29,6 +29,7 @@
 #include "equivalent_polynomials.h"
 #include "UnfittedKernels.h"
 #include "cutquadric.h"
+#include "cutpair.h"
 
 namespace proteus
 {
@@ -1027,6 +1028,55 @@ namespace proteus
           n[I] *= -1.0;
     }
 
+    // The composite weights of a tetrahedron cut by both P1 level sets (the 3D counterpart of the 2D
+    // equivalent_polynomials::composite fits), tabulated at nQ reference points x_ref (nQ * 3):
+    //   wA, wB    the degree-k fits of the regions A = {phi_s > 0, phi_f < 0} and B = {phi_s > 0, phi_f > 0};
+    //   DsA, DsB  the Dirac fits of the two pieces of Gamma_s = {phi_s = 0}: bordering A and bordering B;
+    //   Df        the Dirac fit of the part of Gamma_f = {phi_f = 0} inside the fluid {phi_s > 0}.
+    // phi_s, phi_f: the values at the four vertices (local nodes 0..3; a P2 element passes its first four dofs, so the
+    // cuts are the planes of the vertex values); nodes: the vertex coordinates (3 per vertex, node 0 first). The region
+    // fits satisfy int_K c q dxi = int_R q dxi on the reference element, and a Dirac fit
+    // int_K c q dxi = int_G q dS / |det J| with dS the physical area (cutpair::PairFit), so that the kernel's
+    // |det J| w_q c(x_q) integrates over the physical piece, as for every other fit.
+    // Returns the demotion of the element (-1: the fluid in it is all A, +1: all B; nothing is tabulated then) or 0.
+    // ok is false when the fit could not be made (a degenerate clip); the caller then keeps the single-cut products.
+    template <int nP_fit>
+    inline int compositeTet(const double *phi_s, const double *phi_f, const double *nodes, const double *x_ref, const int nQ,
+                            double *wA, double *wB, double *DsA, double *DsB, double *Df, bool &ok)
+    {
+      const cutpair::P1Tet ps{{phi_s[0], phi_s[1], phi_s[2], phi_s[3]}}, pf{{phi_f[0], phi_f[1], phi_f[2], phi_f[3]}};
+      // J[I * 3 + i] = d x_I / d xi_i: column i is the edge from node 0 to node i + 1 (affine map)
+      double J[9];
+      for (int I = 0; I < 3; I++)
+        for (int i = 0; i < 3; i++)
+          J[I * 3 + i] = nodes[(i + 1) * 3 + I] - nodes[I];
+      cutpair::PairFit fit;
+      try
+      {
+        fit.calculate(ps, pf, nP_fit, J);
+      }
+      catch (const std::exception &)
+      {
+        ok = false;
+        return 0;
+      }
+      ok = true;
+      // the 2D rule: Gamma_f crosses the element but lies in the solid, and the fluid is undivided
+      const int demoted = fit.demoted(1.0e-9);
+      if (demoted != 0)
+        return demoted;
+      for (int k = 0; k < nQ; k++)
+      {
+        const double *x = &x_ref[k * 3];
+        wA[k] = fit.eval(fit.cA, x);
+        wB[k] = fit.eval(fit.cB, x);
+        DsA[k] = fit.eval(fit.cDsA, x);
+        DsB[k] = fit.eval(fit.cDsB, x);
+        Df[k] = fit.eval(fit.cDfActive, x);
+      }
+      return 0;
+    }
+
     // The geometry of the cuts of a mesh, built once by prepare() and read by the residual and the Jacobian alike.
     //
     // For every element: how the solid level set (phi_s, Gamma_s) and the fluid-interface level set (phi_f, Gamma_f) cut
@@ -1202,9 +1252,9 @@ namespace proteus
             jump_a_.insert(jump_a_.end(), JA, JA + nDOF);
             jump_b_.insert(jump_b_.end(), JB, JB + nDOF);
           }
-          // --- an element cut by both: composite fits per intersected region (2D only)
+          // --- an element cut by both: composite fits per intersected region
           int demoted = 0;
-          if (icase_s == 0 && icase_f == 0 && nSpace == 2)
+          if (icase_s == 0 && icase_f == 0)
             demoted = composite_setup(eN, phi_s, phi_f, nodes, in.x_ref);
           demoted_[eN] = (signed char)demoted;
           if (icase_f == 0)
@@ -1375,6 +1425,7 @@ namespace proteus
       // composite fits stored.
       inline int composite_setup(proteus_index_t eN, const double *phi_s, const double *phi_f, const double *nodes, const double *x_ref)
       {
+        static_assert(nSpace == 2 || nSpace == 3, "composite fits: triangles and tetrahedra");
         if constexpr (nSpace == 2)
         {
           const double phi_s3[3] = {phi_s[0], phi_s[1], phi_s[2]};
@@ -1408,7 +1459,16 @@ namespace proteus
           store_composite(eN, regionsOk, dfOk, [&](int k) { return CompositeQ{at(cA, k), at(cB, k), at(cDA, k), at(cDB, k)}; },
                           [&](int k) { return at(cDFa, k); });
         }
-        (void)eN; (void)phi_s; (void)phi_f; (void)nodes; (void)x_ref;
+        else
+        {
+          // a tetrahedron: exact clipping by both planes and moment fits (cutpair), the demotion by reference volume
+          double wA[nQ], wB[nQ], DsA[nQ], DsB[nQ], Df[nQ];
+          bool ok = false;
+          const int demoted = compositeTet<nP_fit>(phi_s, phi_f, nodes, x_ref, nQ, wA, wB, DsA, DsB, Df, ok);
+          if (demoted != 0)
+            return demoted;
+          store_composite(eN, ok, ok, [&](int k) { return CompositeQ{wA[k], wB[k], DsA[k], DsB[k]}; }, [&](int k) { return Df[k]; });
+        }
         return 0;
       }
 
