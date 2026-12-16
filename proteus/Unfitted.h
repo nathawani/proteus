@@ -99,56 +99,6 @@ namespace proteus
       solveSmallLinearSystem<nSpace>(E, dphi, grad);
     }
 
-    // P1 linear basis solver (overload for 3 nodal values)
-    //
-    // Solves the same constraint system as
-    // proteus.ifemBasisCoefficients._solveCoefficients_P1 (nodal
-    // interpolation + interface continuity + flux jump), but numerically:
-    // the constraint matrix depends only on (x0,y0,nx,ny,ma,mb) -- not on
-    // nodal_values -- so this is a plain 6x6 linear solve with no symbolic
-    // differentiation and no Python round-trip.
-    inline std::array<double, 6> solve_ifem_basis_coefficients(
-        int basis_order,
-        double x0,
-        double y0,
-        double nx,
-        double ny,
-        double ma,
-        double mb,
-        double jf,
-        double Jit00,
-        double Jit01,
-        double Jit10,
-        double Jit11,
-        const std::array<double, 3> &nodal_values)
-    {
-      (void)basis_order; // always 1 for this overload
-      const double tx = Jit00 * nx + Jit10 * ny;
-      const double ty = Jit01 * nx + Jit11 * ny;
-
-      // unknowns: [a1,a2,a3,b1,b2,b3]
-      double A[36] = {
-          1., 0., 0., 0., 0., 0.,
-          0., 0., 0., 1., 1., 0.,
-          0., 0., 0., 1., 0., 1.,
-          -1., -x0, 0., 1., x0, 0.,
-          -1., 0., -y0, 1., 0., y0,
-          0., -ma * tx, -ma * ty, 0., mb * tx, mb * ty};
-      double rhs[6] = {nodal_values[0], nodal_values[1], nodal_values[2], 0.0, 0.0, jf};
-
-      double coeffs[6];
-      solveSmallLinearSystem<6>(A, rhs, coeffs);
-
-      std::array<double, 6> out;
-      for (int i = 0; i < 6; ++i)
-      {
-        out[i] = coeffs[i];
-        if (std::isnan(out[i]) || std::isinf(out[i]))
-          throw std::runtime_error("solve_ifem_basis_coefficients (P1) returned NaN or Inf");
-      }
-      return out;
-    }
-
     // P2 quadratic basis solver (overload for 6 nodal values)
     //
     // Solves the same constraint system as
@@ -319,23 +269,23 @@ namespace proteus
       return out;
     }
 
-    // The two-sided P1 IFEM basis on a tetrahedron, in closed form (C44 phase 2; math plan section 2.1).
+    // The two-sided P1 IFE basis on a simplex in any dimension (triangle, tetrahedron), in closed form.
     //
-    // With phi the P1 level set (phi < 0 is branch a, coefficient ma; phi > 0 is branch b, coefficient mb),
-    // psi^+ = sum_{phi_j > 0} phi_j lambda_j and psi^- = phi - psi^+, the basis function of node i is
-    //     v_i^a = lambda_i - c_i psi^+,      v_i^b = lambda_i + c_i psi^-,
-    //     c_i   = (ma - mb) grad(lambda_i).grad(phi) / D,
-    //     D     = mb grad(psi^-).grad(phi) + ma grad(psi^+).grad(phi).
-    // Both pieces take the value delta_ij at node j (psi^+ vanishes at a negative node, psi^- at a positive
-    // one), they differ by c_i phi (so [v] = 0 on the whole planar cut, for the 1-3, 3-1 and 2-2 splits),
-    // and mb dv^b/dn - ma dv^a/dn = 0 by construction; sum_i c_i = 0 gives a partition of unity. The unit
-    // flux-jump lift (zero nodal values, mb d(l^b)/dn - ma d(l^a)/dn = 1, n = grad(phi)/|grad(phi)|) has
-    // the same denominator: l^a = -cJ psi^+, l^b = cJ psi^-, cJ = |grad(phi)| / D.
+    // With lambda_k the barycentric coordinates (g_k their constant gradients), phi = sum phi_k lambda_k the P1 level
+    // set (phi < 0 is branch a, coefficient ma; phi > 0 is branch b, coefficient mb) and psi_k = max(phi_k, 0), the
+    // basis function of node j has the branch values at the nodes
+    //     wa_jk = delta_jk - c_j psi_k,      wb_jk = delta_jk + c_j (phi_k - psi_k),
+    //     c_j   = (ma - mb) g_j.grad(phi) / D,
+    //     D     = mb (|grad phi|^2 - grad(psi).grad(phi)) + ma grad(psi).grad(phi),
+    // and v_j^a = sum_k wa_jk lambda_k (the same for b). Why: v^b - v^a is linear and vanishes on the plane phi = 0, so
+    // it is kappa phi; fixing the nodal values gives the two lines above for any kappa, and the flux condition
+    // mb grad(v^b).grad(phi) = ma grad(v^a).grad(phi) gives kappa = c_j. The unit flux-jump lift (zero nodal values,
+    // mb d(l^b)/dn - ma d(l^a)/dn = 1, n = grad(phi)/|grad(phi)|) is the same with delta -> 0 and c_j -> |grad phi| / D.
+    // Nothing here depends on the dimension. The branch gradients sum_k w_k g_k are constant: computed once per element.
     //
-    // The basis exists iff D != 0. D > 0 whenever every dihedral angle between a positive and a negative
-    // vertex's faces is at most 90 degrees; on an obtuse tetrahedron D vanishes at particular contrasts.
-    // That case throws (ifem_singular_error); assert() is compiled out and would give garbage. A zero
-    // vertex value counts for neither side; the result does not depend on which side it is given.
+    // The basis exists iff D != 0. D > 0 when no angle between a positive and a negative vertex's faces is obtuse; on an
+    // obtuse simplex D vanishes at one particular contrast. That case throws (ifem_singular_error), in 2D as in 3D. A
+    // vertex value |phi_k| <= 1e-8 counts for neither side; the result does not depend on which side it is given.
     struct ifem_singular_error : public std::runtime_error
     {
       ifem_singular_error(const std::string &what) : std::runtime_error(what) {}
@@ -350,14 +300,17 @@ namespace proteus
     public:
       using CutFrame = equivalent_polynomials::CutFrame;
 
+      // P1 in any dimension: the closed form (see above); 2D P2: a 12x12 solve per basis function.
+      static constexpr bool isP1 = (nP_ifem == nSpace + 1);
+
       // Coefficients of the basis and of the lift for the cut described by `fr`; ma, mb are the coefficients of branch
       // a (phi < 0) and b (phi > 0). Cells the interface only touches (fr.corner, fr.edge) get the ordinary basis.
       inline void calculate_coefficients(const CutFrame &fr, const double ma, const double mb)
       {
-        if constexpr (nSpace == 3)
-          calculate_coefficients_tet(fr, ma, mb);
+        if constexpr (isP1)
+          calculate_coefficients_p1(fr, ma, mb);
         else
-          calculate_coefficients_2d(fr, ma, mb);
+          calculate_coefficients_p2(fr, ma, mb);
       }
 
       // Evaluate the basis (and the lift) at the quadrature points of an element (or of its faces) and make point 0
@@ -369,12 +322,19 @@ namespace proteus
           const double *xi = &xi_q[q * nSpace];
           double *va = isBoundary ? &_va_ebq[q * nP_ifem] : &_va[q * nP_ifem];
           double *vb = isBoundary ? &_vb_ebq[q * nP_ifem] : &_vb[q * nP_ifem];
-          calculate_basis(xi, va, vb);
-          if (isBoundary)
-            calculate_basis_gradients(fr, xi, &_va_x_ebq[q * nP_ifem], &_va_y_ebq[q * nP_ifem], &_va_z_ebq[q * nP_ifem], &_vb_x_ebq[q * nP_ifem], &_vb_y_ebq[q * nP_ifem], &_vb_z_ebq[q * nP_ifem]);
+          double *ga[3] = {isBoundary ? &_va_x_ebq[q * nP_ifem] : &_va_x[q * nP_ifem], isBoundary ? &_va_y_ebq[q * nP_ifem] : &_va_y[q * nP_ifem],
+                           isBoundary ? &_va_z_ebq[q * nP_ifem] : &_va_z[q * nP_ifem]};
+          double *gb[3] = {isBoundary ? &_vb_x_ebq[q * nP_ifem] : &_vb_x[q * nP_ifem], isBoundary ? &_vb_y_ebq[q * nP_ifem] : &_vb_y[q * nP_ifem],
+                           isBoundary ? &_vb_z_ebq[q * nP_ifem] : &_vb_z[q * nP_ifem]};
+          double *psi = isBoundary ? &_psi_ebq[q * 8] : &_psi[q * 8];
+          if constexpr (isP1)
+            evaluate_p1(xi, va, vb, ga, gb, psi);
           else
-            calculate_basis_gradients(fr, xi, &_va_x[q * nP_ifem], &_va_y[q * nP_ifem], &_va_z[q * nP_ifem], &_vb_x[q * nP_ifem], &_vb_y[q * nP_ifem], &_vb_z[q * nP_ifem]);
-          calculate_lift(fr, xi, isBoundary ? &_psi_ebq[q * 8] : &_psi[q * 8]);
+          {
+            calculate_basis(xi, va, vb);
+            calculate_basis_gradients(fr, xi, ga[0], ga[1], ga[2], gb[0], gb[1], gb[2]);
+            calculate_lift(fr, xi, psi);
+          }
         }
         cut = !(fr.edge == -1 || fr.corner == -1 || fr.edge == 1 || fr.corner == 1);
         if (isBoundary)
@@ -448,10 +408,14 @@ namespace proteus
       // the arrays VA()/VB()/VA_x()/... hand straight back to the caller
       double _va_q[nP_ifem] = {}, _vb_q[nP_ifem] = {}, _va_x_q[nP_ifem] = {}, _va_y_q[nP_ifem] = {}, _va_z_q[nP_ifem] = {},
              _vb_x_q[nP_ifem] = {}, _vb_y_q[nP_ifem] = {}, _vb_z_q[nP_ifem] = {};
-      // coefficients in the monomials 1, xi, eta, xi*eta, xi^2, eta^2 (2D) or 1, xi, eta, zeta (3D P1, the first four)
+      // P1: each branch as its values at the (permuted) nodes, and its constant physical gradient (z is zero in 2D).
+      // Row nP_ifem is the unit flux-jump lift.
+      double _wa[nP_ifem + 1][nSpace + 1] = {}, _wb[nP_ifem + 1][nSpace + 1] = {};
+      double _ga[nP_ifem + 1][3] = {}, _gb[nP_ifem + 1][3] = {};
+      // 2D P2: coefficients in the monomials 1, xi, eta, xi*eta, xi^2, eta^2
       double _a1[nP_ifem] = {}, _a2[nP_ifem] = {}, _a3[nP_ifem] = {}, _b1[nP_ifem] = {}, _b2[nP_ifem] = {}, _b3[nP_ifem] = {};
       double _a4[nP_ifem] = {}, _a5[nP_ifem] = {}, _a6[nP_ifem] = {}, _b4[nP_ifem] = {}, _b5[nP_ifem] = {}, _b6[nP_ifem] = {};
-      // unit flux-jump lift: coefficients (same monomial order) and values/gradients
+      // unit flux-jump lift: coefficients (same monomial order; 2D P2) and values/gradients
       // [psi_a, psi_a_x, psi_a_y, psi_a_z, psi_b, psi_b_x, psi_b_y, psi_b_z] at the quadrature points (z is zero in 2D)
       double _lift_a[6] = {0., 0., 0., 0., 0., 0.}, _lift_b[6] = {0., 0., 0., 0., 0., 0.};
       double _psi[nQ * 8] = {}, _psi_ebq[nEBQ * 8] = {}, _psi_q[8] = {0., 0., 0., 0., 0., 0., 0., 0.};
@@ -460,7 +424,7 @@ namespace proteus
       double _va_x[nQ * nP_ifem] = {}, _va_y[nQ * nP_ifem] = {}, _va_z[nQ * nP_ifem] = {}, _vb_x[nQ * nP_ifem] = {}, _vb_y[nQ * nP_ifem] = {}, _vb_z[nQ * nP_ifem] = {};
       double _va_x_ebq[nEBQ * nP_ifem] = {}, _va_y_ebq[nEBQ * nP_ifem] = {}, _va_z_ebq[nEBQ * nP_ifem] = {}, _vb_x_ebq[nEBQ * nP_ifem] = {}, _vb_y_ebq[nEBQ * nP_ifem] = {}, _vb_z_ebq[nEBQ * nP_ifem] = {};
 
-      inline void calculate_coefficients_2d(const CutFrame &fr, const double ma, const double mb)
+      inline void calculate_coefficients_p2(const CutFrame &fr, const double ma, const double mb)
       {
     assert(nSpace == 2);
     assert(nSpace + 1 == 3);
@@ -478,63 +442,6 @@ namespace proteus
 
     switch (nP_ifem)
     {
-    case 3:
-    {
-      static const double vall_p1[9] = {
-          1., 0., 0.,
-          0., 1., 0.,
-          0., 0., 1.};
-      vall = vall_p1;
-      for (int j = 0; j < 3; j++)
-      {
-        int i = fr.permutation[j];
-        double v[3] = {0.0, 0.0, 0.0};
-        v[0] = vall[j * 3 + 0];
-        v[1] = vall[j * 3 + 1];
-        v[2] = vall[j * 3 + 2];
-
-        if (fr.corner || fr.edge)
-        {
-          _a1[i] = v[0];
-          _a2[i] = -v[0] + v[1];
-          _a3[i] = -v[0] + v[2];
-          _b1[i] = v[0];
-          _b2[i] = -v[0] + v[1];
-          _b3[i] = -v[0] + v[2];
-        }
-        else
-        {
-          // nathawani: Implement inside out case directly here.
-          const std::array<double, 3> nodal_values = {v[0], v[1], v[2]};
-          if (fr.inside_out)
-          {
-            const std::array<double, 6> coeffs = solve_ifem_basis_coefficients(
-              1, x0, y0, nx, ny, mb, ma, 0.0, Jit00, Jit01, Jit10, Jit11, nodal_values);
-              
-            _b1[i] = coeffs[0];
-            _b2[i] = coeffs[1];
-            _b3[i] = coeffs[2];
-            _a1[i] = coeffs[3];
-            _a2[i] = coeffs[4];
-            _a3[i] = coeffs[5];
-          }
-          else
-          {
-
-            const std::array<double, 6> coeffs = solve_ifem_basis_coefficients(
-              1, x0, y0, nx, ny, ma, mb, 0.0, Jit00, Jit01, Jit10, Jit11, nodal_values);
-            
-            _a1[i] = coeffs[0];
-            _a2[i] = coeffs[1];
-            _a3[i] = coeffs[2];
-            _b1[i] = coeffs[3];
-            _b2[i] = coeffs[4];
-            _b3[i] = coeffs[5];
-          }
-        }
-      }
-      break;
-    }
     case 6:
     {
       static const double vall_p2[36] = {
@@ -649,18 +556,6 @@ namespace proteus
       const double jf_unit = (n_dot_gphi >= 0.0) ? 1.0 : -1.0;
       double *first = fr.inside_out ? _lift_b : _lift_a, *second = fr.inside_out ? _lift_a : _lift_b;
       const double m_first = fr.inside_out ? mb : ma, m_second = fr.inside_out ? ma : mb;
-      if (nP_ifem == 3)
-      {
-        const std::array<double, 3> zero = {0., 0., 0.};
-        const std::array<double, 6> c = solve_ifem_basis_coefficients(
-            1, x0, y0, nx, ny, m_first, m_second, jf_unit, Jit00, Jit01, Jit10, Jit11, zero);
-        for (int i = 0; i < 3; i++)
-        {
-          first[i] = c[i];
-          second[i] = c[3 + i];
-        }
-      }
-      else if (nP_ifem == 6)
       {
         const std::array<double, 6> zero = {0., 0., 0., 0., 0., 0.};
         const std::array<double, 12> c = solve_ifem_basis_coefficients(
@@ -674,257 +569,185 @@ namespace proteus
     }
       }
 
-      inline void calculate_coefficients_tet(const CutFrame &fr, const double ma, const double mb)
+      // The closed form above. Branch j of the permuted ordering is stored as basis function fr.permutation[j], with
+      // its values at the permuted nodes (the quadrature points come in the permuted reference frame too).
+      inline void calculate_coefficients_p1(const CutFrame &fr, const double ma, const double mb)
       {
-    static_assert(nSpace == 3, "the closed-form tetrahedron basis");
-    if (nP_ifem != 4)
-      throw std::runtime_error("Simplex: the two-sided IFEM basis on tetrahedra is implemented for P1 only");
-    for (int i = 0; i < 6; i++)
-    {
-      _lift_a[i] = 0.0;
-      _lift_b[i] = 0.0;
-    }
-    if (fr.corner || fr.edge)
-    {
-      // not cut: the interface touches the element only at a vertex, edge or face; both branches are the
-      // ordinary linear basis
-      for (int j = 0; j < 4; j++)
-      {
-        const int i = fr.permutation[j];
-        const double v[4] = {j == 0 ? 1.0 : 0.0, j == 1 ? 1.0 : 0.0, j == 2 ? 1.0 : 0.0, j == 3 ? 1.0 : 0.0};
-        _a1[i] = v[0];
-        _a2[i] = v[1] - v[0];
-        _a3[i] = v[2] - v[0];
-        _a4[i] = v[3] - v[0];
-        _b1[i] = _a1[i];
-        _b2[i] = _a2[i];
-        _b3[i] = _a3[i];
-        _b4[i] = _a4[i];
-      }
-      return;
-    }
-    // physical gradients of the barycentric coordinates in the permuted ordering: lambda_{k+1} = xi_k
-    double g[4][3];
-    for (int k = 0; k < 3; k++)
-      for (int I = 0; I < 3; I++)
-        g[k + 1][I] = fr.inv_Jac[k * 3 + I];
-    for (int I = 0; I < 3; I++)
-      g[0][I] = -(g[1][I] + g[2][I] + g[3][I]);
-    double gphi[3] = {0., 0., 0.}, gpsi[3] = {0., 0., 0.}, psi[4];
-    for (int j = 0; j < 4; j++)
-    {
-      psi[j] = fr.phi[j] > 0.0 ? fr.phi[j] : 0.0;
-      for (int I = 0; I < 3; I++)
-      {
-        gphi[I] += fr.phi[j] * g[j][I];
-        gpsi[I] += psi[j] * g[j][I];
-      }
-    }
-    const double gg = gphi[0] * gphi[0] + gphi[1] * gphi[1] + gphi[2] * gphi[2];
-    const double s_plus = gpsi[0] * gphi[0] + gpsi[1] * gphi[1] + gpsi[2] * gphi[2]; // grad(psi^+).grad(phi)
-    const double D = mb * (gg - s_plus) + ma * s_plus;
-    if (!(gg > 0.0) || !(std::fabs(D) >= ifem_singular_tol * std::max(std::fabs(ma), std::fabs(mb)) * gg))
-    {
-      std::ostringstream msg;
-      msg << std::setprecision(6) << "the two-sided P1 IFEM basis does not exist on this tetrahedron: D = mb grad(psi-).grad(phi) + ma "
-          << "grad(psi+).grad(phi) = " << D << " (|grad phi|^2 = " << gg << ", s = grad(psi+).grad(phi)/|grad phi|^2 = "
-          << (gg > 0.0 ? s_plus / gg : 0.0) << ", ma = " << ma << ", mb = " << mb
-          << "). A tetrahedron with a dihedral angle above 90 degrees is singular at the contrast ma/mb = 1 - 1/s; use a mesh without obtuse "
-          << "dihedral angles (e.g. structured tetrahedra) or a different contrast.";
-      throw ifem_singular_error(msg.str());
-    }
-    const double cJ = std::sqrt(gg) / D;
-    for (int j = 0; j < 4; j++)
-    {
-      const int i = fr.permutation[j];
-      const double c_j = (ma - mb) * (g[j][0] * gphi[0] + g[j][1] * gphi[1] + g[j][2] * gphi[2]) / D;
-      // nodal values of the two pieces at the permuted nodes k
-      double wa[4], wb[4];
-      for (int k = 0; k < 4; k++)
-      {
-        wa[k] = (k == j ? 1.0 : 0.0) - c_j * psi[k];
-        wb[k] = (k == j ? 1.0 : 0.0) + c_j * (fr.phi[k] - psi[k]);
-      }
-      _a1[i] = wa[0];
-      _a2[i] = wa[1] - wa[0];
-      _a3[i] = wa[2] - wa[0];
-      _a4[i] = wa[3] - wa[0];
-      _b1[i] = wb[0];
-      _b2[i] = wb[1] - wb[0];
-      _b3[i] = wb[2] - wb[0];
-      _b4[i] = wb[3] - wb[0];
-    }
-    // unit flux-jump lift, coefficients in 1, xi, eta, zeta
-    double la[4], lb[4];
-    for (int k = 0; k < 4; k++)
-    {
-      la[k] = -cJ * psi[k];
-      lb[k] = cJ * (fr.phi[k] - psi[k]);
-    }
-    _lift_a[0] = la[0];
-    _lift_a[1] = la[1] - la[0];
-    _lift_a[2] = la[2] - la[0];
-    _lift_a[3] = la[3] - la[0];
-    _lift_b[0] = lb[0];
-    _lift_b[1] = lb[1] - lb[0];
-    _lift_b[2] = lb[2] - lb[0];
-    _lift_b[3] = lb[3] - lb[0];
+        constexpr int n = nSpace + 1;
+        // physical gradients of the barycentric coordinates in the permuted ordering: lambda_{k+1} = xi_k, so g_{k+1}
+        // is row k of inv_Jac, and g_0 = -(g_1 + ... + g_d)
+        double g[n][3] = {};
+        for (int k = 0; k < nSpace; k++)
+          for (int I = 0; I < nSpace; I++)
+          {
+            g[k + 1][I] = fr.inv_Jac[k * nSpace + I];
+            g[0][I] -= g[k + 1][I];
+          }
+        // the branch gradients sum_k w_k g_k
+        auto setGradients = [&](const int row)
+        {
+          for (int I = 0; I < 3; I++)
+          {
+            _ga[row][I] = 0.0;
+            _gb[row][I] = 0.0;
+            for (int k = 0; k < n; k++)
+            {
+              _ga[row][I] += _wa[row][k] * g[k][I];
+              _gb[row][I] += _wb[row][k] * g[k][I];
+            }
+          }
+        };
+        if (fr.corner || fr.edge)
+        {
+          // not cut: the interface touches the element only at a vertex, edge or face; both branches are the ordinary
+          // linear basis, and the lift is zero
+          for (int j = 0; j <= n; j++)
+          {
+            for (int k = 0; k < n; k++)
+              _wa[j][k] = _wb[j][k] = (j < n && fr.permutation[k] == (unsigned int)j) ? 1.0 : 0.0;
+            setGradients(j);
+          }
+          return;
+        }
+        double psi[n], gphi[3] = {0., 0., 0.}, gpsi[3] = {0., 0., 0.};
+        for (int k = 0; k < n; k++)
+        {
+          psi[k] = fr.phi[k] > 0.0 ? fr.phi[k] : 0.0;
+          for (int I = 0; I < nSpace; I++)
+          {
+            gphi[I] += fr.phi[k] * g[k][I];
+            gpsi[I] += psi[k] * g[k][I];
+          }
+        }
+        double gg = 0.0, s_plus = 0.0; // |grad phi|^2 and grad(psi).grad(phi)
+        for (int I = 0; I < nSpace; I++)
+        {
+          gg += gphi[I] * gphi[I];
+          s_plus += gpsi[I] * gphi[I];
+        }
+        const double D = mb * (gg - s_plus) + ma * s_plus;
+        if (!(gg > 0.0) || !(std::fabs(D) >= ifem_singular_tol * std::max(std::fabs(ma), std::fabs(mb)) * gg))
+        {
+          std::ostringstream msg;
+          msg << std::setprecision(6) << "the two-sided P1 IFE basis does not exist on this " << (nSpace == 2 ? "triangle" : "tetrahedron")
+              << ": D = mb grad(psi-).grad(phi) + ma grad(psi+).grad(phi) = " << D << " (|grad phi|^2 = " << gg
+              << ", s = grad(psi+).grad(phi)/|grad phi|^2 = " << (gg > 0.0 ? s_plus / gg : 0.0) << ", ma = " << ma << ", mb = " << mb
+              << "). An element with an obtuse angle between a positive and a negative vertex's faces is singular at the contrast "
+              << "ma/mb = 1 - 1/s; use a mesh without obtuse angles (e.g. structured) or a different contrast.";
+          throw ifem_singular_error(msg.str());
+        }
+        // rows 0..n-1: the basis functions (stored at fr.permutation[j]); row n: the unit flux-jump lift
+        for (int j = 0; j <= n; j++)
+        {
+          const int row = j < n ? (int)fr.permutation[j] : n;
+          double c = std::sqrt(gg) / D; // the lift
+          if (j < n)
+          {
+            double ggj = 0.0;
+            for (int I = 0; I < nSpace; I++)
+              ggj += g[j][I] * gphi[I];
+            c = (ma - mb) * ggj / D;
+          }
+          for (int k = 0; k < n; k++)
+          {
+            _wa[row][k] = (k == j ? 1.0 : 0.0) - c * psi[k];
+            _wb[row][k] = (k == j ? 1.0 : 0.0) + c * (fr.phi[k] - psi[k]);
+          }
+          setGradients(row);
+        }
       }
 
+      // P1 at one point xi of the permuted reference element: values sum_k w_k lambda_k; the gradients are constant
+      inline void evaluate_p1(const double *xi, double *va, double *vb, double *const *ga, double *const *gb, double *psi)
+      {
+        constexpr int n = nSpace + 1;
+        double lambda[n];
+        lambda[0] = 1.0;
+        for (int I = 0; I < nSpace; I++)
+        {
+          lambda[I + 1] = xi[I];
+          lambda[0] -= xi[I];
+        }
+        for (int i = 0; i <= nP_ifem; i++)
+        {
+          double a = 0.0, b = 0.0;
+          for (int k = 0; k < n; k++)
+          {
+            a += _wa[i][k] * lambda[k];
+            b += _wb[i][k] * lambda[k];
+          }
+          if (i < nP_ifem)
+          {
+            va[i] = a;
+            vb[i] = b;
+            for (int I = 0; I < 3; I++)
+            {
+              ga[I][i] = _ga[i][I];
+              gb[I][i] = _gb[i][I];
+            }
+          }
+          else
+          {
+            psi[0] = a;
+            psi[4] = b;
+            for (int I = 0; I < 3; I++)
+            {
+              psi[1 + I] = _ga[i][I];
+              psi[5 + I] = _gb[i][I];
+            }
+          }
+        }
+      }
+
+      // 2D P2: the branches and the lift as quadratics in the permuted reference coordinates; gradients by inv_Jac^T
       inline void calculate_lift(const CutFrame &fr, const double *xi, double *psi)
       {
-    const double *c[2] = {_lift_a, _lift_b};
-    for (int s = 0; s < 2; s++)
-    {
-      const double *a = c[s];
-      double val, g_ref[3] = {0.0, 0.0, 0.0};
-      if constexpr (nSpace == 3)
-      {
-        val = a[0] + a[1] * xi[0] + a[2] * xi[1] + a[3] * xi[2];
-        g_ref[0] = a[1];
-        g_ref[1] = a[2];
-        g_ref[2] = a[3];
-      }
-      else
-      {
-        val = a[0] + a[1] * xi[0] + a[2] * xi[1] + a[3] * xi[0] * xi[1] + a[4] * xi[0] * xi[0] + a[5] * xi[1] * xi[1];
-        g_ref[0] = a[1] + a[3] * xi[1] + 2.0 * a[4] * xi[0];
-        g_ref[1] = a[2] + a[3] * xi[0] + 2.0 * a[5] * xi[1];
-      }
-      double g[3] = {0.0, 0.0, 0.0};
-      for (int I = 0; I < nSpace && I < 3; I++)
-        for (int J = 0; J < nSpace && J < 3; J++)
-          g[I] += fr.inv_Jac[J * nSpace + I] * g_ref[J];
-      psi[4 * s + 0] = val;
-      psi[4 * s + 1] = g[0];
-      psi[4 * s + 2] = g[1];
-      psi[4 * s + 3] = g[2];
-    }
+        const double *c[2] = {_lift_a, _lift_b};
+        for (int s = 0; s < 2; s++)
+        {
+          const double *a = c[s];
+          const double val = a[0] + a[1] * xi[0] + a[2] * xi[1] + a[3] * xi[0] * xi[1] + a[4] * xi[0] * xi[0] + a[5] * xi[1] * xi[1];
+          const double g_ref[2] = {a[1] + a[3] * xi[1] + 2.0 * a[4] * xi[0], a[2] + a[3] * xi[0] + 2.0 * a[5] * xi[1]};
+          double g[2] = {0.0, 0.0};
+          for (int I = 0; I < 2; I++)
+            for (int J = 0; J < 2; J++)
+              g[I] += fr.inv_Jac[J * nSpace + I] * g_ref[J];
+          psi[4 * s + 0] = val;
+          psi[4 * s + 1] = g[0];
+          psi[4 * s + 2] = g[1];
+          psi[4 * s + 3] = 0.0;
+        }
       }
 
       inline void calculate_basis(const double *xi, double *va, double *vb)
       {
-    // Switch on nP_ifem to compute basis functions at given xi
-    if constexpr (nSpace == 3)
-    {
-      // P1 on a tetrahedron (the only 3D order implemented)
-      for (int i = 0; i < nP_ifem; i++)
-      {
-        va[i] = _a1[i] + _a2[i] * xi[0] + _a3[i] * xi[1] + _a4[i] * xi[2];
-        vb[i] = _b1[i] + _b2[i] * xi[0] + _b3[i] * xi[1] + _b4[i] * xi[2];
-      }
-      return;
-    }
-    switch (nP_ifem)
-    {
-    case 3:
-      for (int i = 0; i < nP_ifem; i++)
-      {
-        va[i] = _a1[i] + _a2[i] * xi[0] + _a3[i] * xi[1];
-        vb[i] = _b1[i] + _b2[i] * xi[0] + _b3[i] * xi[1];
-
-                 
-      }
-      break;
-    case 6:
-      for (int i = 0; i < nP_ifem; i++)
-      {
-        va[i] = _a1[i] + _a2[i] * xi[0] + _a3[i] * xi[1] + _a4[i] * xi[0] * xi[1] + _a5[i] * xi[0] * xi[0] + _a6[i] * xi[1] * xi[1];
-        vb[i] = _b1[i] + _b2[i] * xi[0] + _b3[i] * xi[1] + _b4[i] * xi[0] * xi[1] + _b5[i] * xi[0] * xi[0] + _b6[i] * xi[1] * xi[1];
-
-                 
-
-      }
-      break;
-    default:
-      throw std::runtime_error("Simplex::_calculate_basis not implemented for order > 2");
-    }
+        for (int i = 0; i < nP_ifem; i++)
+        {
+          va[i] = _a1[i] + _a2[i] * xi[0] + _a3[i] * xi[1] + _a4[i] * xi[0] * xi[1] + _a5[i] * xi[0] * xi[0] + _a6[i] * xi[1] * xi[1];
+          vb[i] = _b1[i] + _b2[i] * xi[0] + _b3[i] * xi[1] + _b4[i] * xi[0] * xi[1] + _b5[i] * xi[0] * xi[0] + _b6[i] * xi[1] * xi[1];
+        }
       }
 
       inline void calculate_basis_gradients(const CutFrame &fr, const double *xi, double *va_x, double *va_y, double *va_z, double *vb_x, double *vb_y, double *vb_z)
       {
-    // Switch on nP_ifem to compute basis functions gradients at given xi
-    if constexpr (nSpace == 3)
-    {
-      // P1 on a tetrahedron: constant reference gradients (a2, a3, a4)
-      for (int i = 0; i < nP_ifem; i++)
-      {
-        const double ga_ref[3] = {_a2[i], _a3[i], _a4[i]}, gb_ref[3] = {_b2[i], _b3[i], _b4[i]};
-        double ga[3] = {0.0, 0.0, 0.0}, gb[3] = {0.0, 0.0, 0.0};
-        for (int I = 0; I < 3; I++)
-          for (int J = 0; J < 3; J++)
-          {
-            ga[I] += fr.inv_Jac[J * 3 + I] * ga_ref[J];
-            gb[I] += fr.inv_Jac[J * 3 + I] * gb_ref[J];
-          }
-        va_x[i] = ga[0];
-        va_y[i] = ga[1];
-        va_z[i] = ga[2];
-        vb_x[i] = gb[0];
-        vb_y[i] = gb[1];
-        vb_z[i] = gb[2];
-      }
-      return;
-    }
-    switch (nP_ifem)
-    {
-      case 3:
-      for (int i = 0; i < nP_ifem; i++)
-      {
-        double grad_va[2] = {0.0, 0.0}, grad_vb[2] = {0.0, 0.0}, grad_va_ref[2] = {0.0, 0.0}, grad_vb_ref[2] = {0.0, 0.0};
-
-        grad_va_ref[0] = _a2[i];
-        grad_va_ref[1] = _a3[i];
-        grad_vb_ref[0] = _b2[i];
-        grad_vb_ref[1] = _b3[i];
-        for (int I = 0; I < nSpace; I++)
+        for (int i = 0; i < nP_ifem; i++)
         {
-          for (int J = 0; J < nSpace; J++)
-          {
-            grad_va[I] += fr.inv_Jac[J * nSpace + I] * grad_va_ref[J];
-            grad_vb[I] += fr.inv_Jac[J * nSpace + I] * grad_vb_ref[J];
-          }
+          const double ga_ref[2] = {_a2[i] + _a4[i] * xi[1] + 2.0 * _a5[i] * xi[0], _a3[i] + _a4[i] * xi[0] + 2.0 * _a6[i] * xi[1]};
+          const double gb_ref[2] = {_b2[i] + _b4[i] * xi[1] + 2.0 * _b5[i] * xi[0], _b3[i] + _b4[i] * xi[0] + 2.0 * _b6[i] * xi[1]};
+          double ga[2] = {0.0, 0.0}, gb[2] = {0.0, 0.0};
+          for (int I = 0; I < 2; I++)
+            for (int J = 0; J < 2; J++)
+            {
+              ga[I] += fr.inv_Jac[J * nSpace + I] * ga_ref[J];
+              gb[I] += fr.inv_Jac[J * nSpace + I] * gb_ref[J];
+            }
+          va_x[i] = ga[0];
+          va_y[i] = ga[1];
+          va_z[i] = 0.0;
+          vb_x[i] = gb[0];
+          vb_y[i] = gb[1];
+          vb_z[i] = 0.0;
         }
-        va_x[i] = grad_va[0];
-        va_y[i] = grad_va[1];
-        va_z[i] = 0.0;
-        vb_x[i] = grad_vb[0];
-        vb_y[i] = grad_vb[1];
-        vb_z[i] = 0.0;
-
-
-      }
-      break;
-    case 6:
-      for (int i = 0; i < nP_ifem; i++)
-      {
-        double grad_va[2] = {0.0, 0.0}, grad_vb[2] = {0.0, 0.0}, grad_va_ref[2] = {0.0, 0.0}, grad_vb_ref[2] = {0.0, 0.0};
-
-        grad_va_ref[0] = _a2[i] + _a4[i] * xi[1] + 2.0 * _a5[i] * xi[0];
-        grad_va_ref[1] = _a3[i] + _a4[i] * xi[0] + 2.0 * _a6[i] * xi[1];
-        grad_vb_ref[0] = _b2[i] + _b4[i] * xi[1] + 2.0 * _b5[i] * xi[0];
-        grad_vb_ref[1] = _b3[i] + _b4[i] * xi[0] + 2.0 * _b6[i] * xi[1];
-
-
-        for (int I = 0; I < nSpace; I++)
-        {
-          for (int J = 0; J < nSpace; J++)
-          {
-            grad_va[I] += fr.inv_Jac[J * nSpace + I] * grad_va_ref[J];
-            grad_vb[I] += fr.inv_Jac[J * nSpace + I] * grad_vb_ref[J];
-          }
-        }
-        va_x[i] = grad_va[0];
-        va_y[i] = grad_va[1];
-        va_z[i] = 0.0;
-        vb_x[i] = grad_vb[0];
-        vb_y[i] = grad_vb[1];
-        vb_z[i] = 0.0;
-      }
-      break;
-    default:
-      throw std::runtime_error("Simplex::_calculate_basis_gradients not implemented for order > 2");
-    }
       }
     };
 

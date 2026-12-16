@@ -7,13 +7,14 @@ and share no code with the kernel:
 
 * ``pointwise_basis``: the defining conditions solved as a linear system, as IFEM_3D.ipynb does (nodal values,
   continuity at d cut points, one flux condition), for any dimension;
-* ``closed_form``: the formula of the C44 plan, section 2.1, for any dimension, so the 2D construction that ADR
-  already uses (the 6x6 solve of Unfitted.h) is checked against the same formula;
+* ``closed_form``: the formula of the C44 plan, section 2.1, for any dimension (the kernel now builds the P1 basis
+  from this formula in 2D as in 3D, so the pointwise solve is the independent oracle);
 * the 32 coefficients IFEM_3D.ipynb prints for x0 = y0 = z0 = 0.45, mu_a = 2, mu_b = 1.
 
 What is checked: nodal values, partition of unity, continuity on the cut, zero flux jump, agreement of the three
 constructions to rounding for random tetrahedra, node orderings and orientations, all three splits, contrasts
-1e-3 .. 1e3; the unit flux-jump lift; the singular-basis guard (obtuse tetrahedron at the critical contrast).
+1e-3 .. 1e3; the unit flux-jump lift; the singular-basis guard (obtuse triangle and tetrahedron at the critical
+contrast).
 """
 import itertools
 import math
@@ -316,14 +317,16 @@ def test_uncut_and_touching_elements_use_the_standard_basis():
     np.testing.assert_allclose(r["vb"][0], bary_of(np.array([[0.2, 0.3, 0.1]]))[0] @ Vp.T, atol=1e-12)
 
 
-def test_singular_basis_on_an_obtuse_tetrahedron_stops_with_a_message():
-    """U3: D = 0 at the contrast ma/mb = 1 - 1/s on a tetrahedron with an obtuse dihedral angle; the kernel
-    raises. The same tetrahedra at other contrasts, and non-obtuse tetrahedra at every contrast, do not."""
+@pytest.mark.parametrize("d", [2, 3])
+def test_singular_basis_on_an_obtuse_simplex_stops_with_a_message(d):
+    """U3: D = 0 at the contrast ma/mb = 1 - 1/s on a simplex with an obtuse angle between a positive and a negative
+    vertex's faces; the kernel raises, on triangles (the closed form since the 2D 6x6 solve was retired) as on
+    tetrahedra. The same simplices at other contrasts, and non-obtuse simplices at every contrast, do not."""
     rng = np.random.default_rng(3)
     found = None
     for it in range(20000):
-        X = random_simplex(rng, 3, nonobtuse=False)
-        phi = random_cut(rng, 3)
+        X = random_simplex(rng, d, nonobtuse=False)
+        phi = random_cut(rng, d)
         G = bary_gradients(X)
         gphi = phi @ G
         psi = np.where(phi > 0, phi, 0.0)
@@ -335,16 +338,16 @@ def test_singular_basis_on_an_obtuse_tetrahedron_stops_with_a_message():
                 break
     assert found is not None
     X, phi, ratio = found
-    pts = np.array([[0.2, 0.2, 0.2]])
+    pts = np.full((1, d), 0.2)
     with pytest.raises(RuntimeError, match="does not exist.*obtuse"):
-        evaluate(3, X, phi, pts, ratio, 1.0)
-    evaluate(3, X, phi, pts, 1.5 * ratio, 1.0)           # nearby contrast: fine
-    evaluate(3, X, phi, pts, 1.0, 1.0)
-    # every non-obtuse tetrahedron at every contrast up to 1e6
+        evaluate(d, X, phi, pts, ratio, 1.0)
+    evaluate(d, X, phi, pts, 1.5 * ratio, 1.0)           # nearby contrast: fine
+    evaluate(d, X, phi, pts, 1.0, 1.0)
+    # every non-obtuse simplex at every contrast up to 1e6
     for it in range(100):
-        Xn = random_simplex(rng, 3)
-        evaluate(3, Xn, random_cut(rng, 3), pts, 1e-6, 1.0)
-        evaluate(3, Xn, random_cut(rng, 3), pts, 1.0, 1e-6)
+        Xn = random_simplex(rng, d)
+        evaluate(d, Xn, random_cut(rng, d), pts, 1e-6, 1.0)
+        evaluate(d, Xn, random_cut(rng, d), pts, 1.0, 1e-6)
 
 
 def test_basis_values_stay_bounded_on_a_small_cut():
