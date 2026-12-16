@@ -29,7 +29,8 @@ opts = Context.Options([
         "plane_curved / sphere_curved use the P2 level set as a quadric (embeddedBoundary_curved, P2 only, C44 phase 1b); "
         "ifem_plane (manufactured two-material solution across a plane), ifem_pwl (piecewise linear: in the "
         "IFE space, so P1 reproduces it) and ifem_sphere (radial, curved interface) use the two-sided P1 "
-        "IFEM basis, immersedBoundary alone (C44 phase 2); scifem, pg and both still stop"),
+        "IFEM basis, immersedBoundary alone (C44 phase 2); pg still stops, and robin and both stop with P2 "
+        "(with P1 they run: the hybrid three-phase cases are test/ci/ladr_3p_3d_p.py)"),
     ("mua", 1.0, "diffusion on the phi_f < 0 side of an ifem_* case (the two-sided IFEM basis, C44 phase 2)"),
     ("mub", 10.0, "diffusion on the phi_f > 0 side of an ifem_* case"),
     ("scifem", 0.0, "immersedSCIFEM_switch of an ifem_* case: 1 adds the SCIFEM consistency terms on cut triangular faces"),

@@ -419,7 +419,11 @@ def test_p1_immersed_scifem_two_ranks_match_serial(tmp_path):
     np.testing.assert_allclose([par["L2"], par["Linfty"]], [serial["L2"], serial["Linfty"]], rtol=1e-8)
 
 
+# The cut-cell features still refused in 3D, the C44 phase that is to add them, and the options that ask for them. P1
+# has Robin and the hybrid (embedded + immersed) since C44 phase 3 (test/IFEM/test_ifem_3p_3d.py runs them); they are
+# still refused with P2 (the two-sided P2 basis on tetrahedra does not exist), so they are checked on P2 here.
 CUT_PHASE = {"robin": 1, "pg": 2, "both": 3}
+CUT_EXTRA = {"robin": "pOrder=2 qOrder=7", "pg": "", "both": "pOrder=2 qOrder=7"}
 
 
 def _setup(cut, extra=""):
@@ -441,7 +445,7 @@ def _setup(cut, extra=""):
 @pytest.mark.parametrize("cut", sorted(CUT_PHASE))
 def test_cut_cell_features_stop_at_setup_in_3d(cut, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    so, p, n, opts = _setup(cut)
+    so, p, n, opts = _setup(cut, CUT_EXTRA[cut])
     with pytest.raises(NotImplementedError, match=r"2D only.*C44 phase {0}".format(CUT_PHASE[cut])):
         NumericalSolution.NS_base(so, [p], [n], so.sList, opts)
 
@@ -469,7 +473,7 @@ def test_kernel_refuses_cut_cell_features_in_3d(cut, tmp_path, monkeypatch):
     from proteus.kernels import ADR
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(ADR, "_requireSupportedDimension", lambda *a: None)
-    so, p, n, opts = _setup(cut)
+    so, p, n, opts = _setup(cut, CUT_EXTRA[cut])
     with pytest.raises(RuntimeError, match=r"2D only.*C44 phase {0}".format(CUT_PHASE[cut])):
         ns = NumericalSolution.NS_base(so, [p], [n], so.sList, opts)
         ns.calculateSolution("adr3d_cut")

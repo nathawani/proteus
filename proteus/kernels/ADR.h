@@ -1364,10 +1364,10 @@ namespace proteus
 			}
 		}
 
-		// Every cut-cell path below (the two-sided IFEM basis, the cut-face terms: Nitsche and ghost
-		// penalty, SCIFEM, the triply-cut edge correction, and the composite triply-cut fit) is written
-		// for triangles. assert() is compiled out (-DNDEBUG), so in 3D they would not stop, they would
-		// compute garbage. Refuse before any of it runs. The phase numbers are the C44 plan's.
+		// The cut-cell paths were written for triangles first; in 3D, P1 has them all (CutFEM, IFEM, SCIFEM, Robin and the
+		// hybrid triply-cut cells), P2 has the CutFEM solid only. assert() is compiled out (-DNDEBUG), so a path that is not
+		// written for tetrahedra would not stop, it would compute garbage: refuse it before any of it runs. The phase numbers
+		// are the C44 plan's.
 		static void requireSupportedDimension(bool embedded, bool robin, bool immersed, double scifem_switch, double scifem_penalty, bool PG, double ghost_penalty, bool curved = false)
 		{
 			// The curved solid (a P2 level set, C44 phase 1b) is 3D P2 tetrahedra with the embedded solid alone.
@@ -1397,8 +1397,10 @@ namespace proteus
 			// C44 phase 1: the Nitsche terms and the ghost penalty of an embedded boundary on P1 and P2
 			// tetrahedra (planar cut: the vertex values place the plane; P2 needs the degree-7 rule, qOrder 7).
 			(void)ghost_penalty;
-			if (robin)
-				need("embeddedBoundary_robin (Robin condition on the cut solid surface)", 1);
+			// Robin on Gamma_s: the same per-side Dirac weights as the Nitsche terms (P1; the hybrid composite weights, unfitted
+			// phase 3). P2 is not validated in 3D.
+			if (robin && pOrder != 1)
+				need("embeddedBoundary_robin with P2 (Robin condition on the cut solid surface)", 1);
 			// C44 phase 2, P1: the two-sided IFEM basis and the flux-jump lift on P1 tetrahedra
 			if (immersed && pOrder != 1)
 				need("immersedBoundary with P2 (the two-sided P2 basis on tetrahedra)", 2);
@@ -1407,11 +1409,13 @@ namespace proteus
 			(void)scifem_penalty;
 			if (PG)
 				need("PG (Petrov-Galerkin test with the IFEM basis)", 2);
-			if (embedded && immersed)
-				need("embeddedBoundary together with immersedBoundary (triply-cut elements: composite fit, edge correction)", 3);
+			// C44 phase 3, P1: the hybrid CutFEM-IFEM method, both level sets in one tetrahedron (the composite weights of
+			// unfitted::compositeTet, the face weights of unfitted::faceTwoCutWeights, the triply-cut face correction)
+			if (embedded && immersed && pOrder != 1)
+				need("embeddedBoundary together with immersedBoundary with P2 (triply-cut elements: composite fit, face correction)", 3);
 			if (!what.empty())
 				throw std::runtime_error("ADR: not implemented in " + std::to_string(nSpace) +
-										 "D (the cut-cell machinery is 2D only): " + what + ". Planned for C44 phase " +
+										 "D (this part of the cut-cell machinery is 2D only): " + what + ". Planned for C44 phase " +
 										 std::to_string(phase) + ". Plain ADR (no embedded or immersed boundary) runs in 3D.");
 		}
 		void calculateResidual(arguments_dict &args)

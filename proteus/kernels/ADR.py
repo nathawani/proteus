@@ -656,11 +656,12 @@ class Coefficients(TC_base):
                 evaluateAtPoints(self.aOfX[ci], c['x'], c[('a',ci,ci)])
 
 def _requireSupportedDimension(c, nSpace, pOrder=1):
-    """Refuse a cut-cell feature in any dimension but 2.
+    """Refuse a cut-cell feature that is not implemented in 3D.
 
-    The two-sided IFEM basis, the cut-face terms (Nitsche, ghost penalty, SCIFEM, the triply-cut edge
-    correction) and the composite triply-cut fit are triangle-only, and ADR.h's asserts are compiled out
-    (-DNDEBUG), so in 3D they would compute garbage, not stop. The C++ kernel makes the same check
+    In 3D, P1 has every cut-cell path (CutFEM with Nitsche or Robin, the two-sided IFEM basis with SCIFEM and
+    the jump lifts, and the hybrid triply-cut cells: composite fits and the face correction); P2 has the
+    embedded solid alone. ADR.h's asserts are compiled out (-DNDEBUG), so a path not written for tetrahedra
+    would compute garbage, not stop. The C++ kernel makes the same check
     (ADR.h, requireSupportedDimension); this one fails at setup with the same message. The phase numbers
     are the C44 plan's (PROTEUS_CAMPAIGN_ROSTER.md).
     """
@@ -679,17 +680,18 @@ def _requireSupportedDimension(c, nSpace, pOrder=1):
     if nSpace == 2:
         return
     needs = []
-    if c.embeddedBoundary_robin:
-        needs.append(("embeddedBoundary_robin (Robin condition on the cut solid surface)", 1))
+    if c.embeddedBoundary_robin and pOrder != 1:
+        needs.append(("embeddedBoundary_robin with P2 (Robin condition on the cut solid surface)", 1))
     if c.immersedBoundary and pOrder != 1:
         needs.append(("immersedBoundary with P2 (the two-sided P2 basis on tetrahedra)", 2))
     if c.PG:
         needs.append(("PG (Petrov-Galerkin test with the IFEM basis)", 2))
-    if c.embeddedBoundary and c.immersedBoundary:
-        needs.append(("embeddedBoundary together with immersedBoundary (triply-cut elements: composite fit, edge correction)", 3))
+    if c.embeddedBoundary and c.immersedBoundary and pOrder != 1:
+        needs.append(("embeddedBoundary together with immersedBoundary with P2 (triply-cut elements: composite fit, "
+                      "face correction)", 3))
     if needs:
         raise NotImplementedError(
-            "ADR: not implemented in {0}D (the cut-cell machinery is 2D only): {1}. Planned for C44 phase {2}. "
+            "ADR: not implemented in {0}D (this part of the cut-cell machinery is 2D only): {1}. Planned for C44 phase {2}. "
             "Plain ADR (no embedded or immersed boundary) runs in 3D.".format(
                 nSpace, "; ".join(n for n, _ in needs), max(p for _, p in needs)))
 

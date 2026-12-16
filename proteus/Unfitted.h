@@ -1061,8 +1061,12 @@ namespace proteus
         return 0;
       }
       ok = true;
-      // the 2D rule: Gamma_f crosses the element but lies in the solid, and the fluid is undivided
-      const int demoted = fit.demoted(1.0e-9);
+      // Gamma_f crosses the element but lies in the solid, and the fluid is undivided: one region is empty. The tolerance
+      // is round-off only (1e-15 of a reference volume of 1/6), not 2D's 1e-9: the 2D equivalent-polynomial fit is unstable
+      // on a sliver and must drop it, but these fits are one Gram solve of exact moments, so a sliver just gets a small,
+      // correct fit. Dropping slivers up to 1e-9 cost exactness: a piecewise-linear solution in the P1 IFE space was
+      // reproduced to 1e-9..1e-8 instead of 1e-14 (sphere solid, mu_b/mu_a = 5, refinement 1 and 2).
+      const int demoted = fit.demoted(1.0e-15);
       if (demoted != 0)
         return demoted;
       for (int k = 0; k < nQ; k++)

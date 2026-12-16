@@ -74,6 +74,29 @@ phases, including two-rank runs) check these cases against stored values, and
 ``test/test_equivalent_polynomials.py`` checks the cut-cell integration.
 
 
+Three dimensions
+================
+
+On tetrahedra, linear elements (P1) have the whole hybrid method: the embedded solid with Nitsche or
+Robin conditions and the ghost penalty, the two-sided IFEM basis with SCIFEM and the jump lifts, and
+cells cut by both interfaces. A tetrahedron cut by two planes is clipped exactly and each region and
+surface piece gets its own moment-fitted polynomial; the one-sided correction of the triangular faces
+that :math:`\Gamma_f` cuts plays the role of the edge correction in 2D. Quadratic elements (P2) have the
+embedded solid alone (planar or curved cuts); the two-sided P2 basis on tetrahedra is not implemented,
+and ADR stops with a message if it is asked for.
+
+The 3D counterpart of the three-phase driver is ``ladr_3p_3d_p.py`` with ``ladr_3p_3d_n.py``: the cube
+:math:`[-1,1]^3`, :math:`\Gamma_f` a plane not aligned with the mesh, and a sphere centred on it (or a
+half-space, ``solidShape='plane'``). The tests are numbered as in 2D (``1.0``, ``2.0``, ``2.1``,
+``3.0``)::
+
+   % cd test/ci
+   % parun ladr_3p_3d_p.py ladr_3p_3d_n.py -C "test=2.0 refinement=2"
+
+``test/IFEM/test_ifem_3p_3d.py`` checks it: exactness for a piecewise-linear solution, the jump lifts,
+the rates (:math:`L^2` 2, broken :math:`H^1` 1), the Jacobian, stored values, and two ranks against serial.
+
+
 Reference
 =========
 
