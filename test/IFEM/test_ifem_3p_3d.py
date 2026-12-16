@@ -149,6 +149,30 @@ def test_p1_reproduces_a_solution_in_the_ife_space(opts, ctx):
     assert e[0] < 1e-12 and e[1] < 1e-12, e
 
 
+_DEGENERATE = "test=1.0 refinement=0 solidShape='plane' test1fluxJump=0.3 test1solutionJump=0.2 "
+
+
+@pytest.mark.parametrize("planes", [
+    # Gamma_f through one mesh node (the origin) and the solid next to it: cells Gamma_f only touches, phi_f = (-,-,-,0),
+    # are also Gamma_s-cut, and the ghost penalty must not compare their (plain) B branch with a neighbour's B field
+    "solidPlane=(1.0,-0.5,0.3,0.1) interfacePlane=(-0.35,0.25,1.0,0.0)",
+    # Gamma_f on the mesh faces x = 0 and the solid cutting the cells on both sides: no ghost penalty on a face lying on
+    # Gamma_f, and the face's flux-jump load (no cell is cut by Gamma_f) comes from CutGeometry::faceDf
+    "solidPlane=(1.0,-0.5,0.3,0.1) interfacePlane=(1.0,0.0,0.0,0.0)",
+    "solidPlane=(0.3,1.0,-0.5,0.1) interfacePlane=(1.0,0.0,0.0,0.0)",
+    # the same Gamma_f with the solid outside the domain: two-phase IFEM, the face's flux-jump load alone
+    "solidPlane=(1.0,0.0,0.0,10.0) interfacePlane=(1.0,0.0,0.0,0.0)",
+    # a split-cut configuration from the census of every configuration (S2-155: Gamma_f on a face of a Gamma_s-cut cell)
+    "solidPlane=(1.1875,-2.625,1.9375,-1.0) interfacePlane=(0.0,0.0625,0.0,0.0)",
+])
+def test_p1_is_exact_when_the_level_sets_pass_through_mesh_nodes(opts, planes):
+    """Planes through mesh nodes give cells with phi = 0 at a node, an edge or a whole face (split-cuts): test 1.0 must
+    still be reproduced to round-off, with both jumps."""
+    lm, _ = solve(opts, _DEGENERATE + planes)
+    e = errors(lm)
+    assert e[0] < 1e-12 and e[1] < 1e-12, e
+
+
 @pytest.mark.parametrize("jump", ["table2", "table3"])
 def test_the_jump_lifts_add_no_error(opts, jump):
     """A constant solution jump and a constant flux jump are carried exactly by the lifts: the error equals test 2.0's."""
