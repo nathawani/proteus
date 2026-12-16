@@ -1081,6 +1081,38 @@ namespace proteus
       return 0;
     }
 
+    // Gamma_f lies on face f of a tetrahedron (phi_f = 0 at the three vertices of that face): the fit of the part of
+    // the face in the fluid ({phi_s >= 0}), tabulated at the quadrature points like compositeTet's Df, so that
+    // sum_k |det J| w_k Df[k] q(x_k) = int_{F cap fluid} q dS for q in P_nP_fit. Neither element next to such a face is
+    // cut (both are only touched, and their own D is zero), so this is the only place the face's flux-jump load comes
+    // from. phi_s: the four vertex values of the solid (all >= 0 for an element wholly in the fluid). Returns false if the
+    // fit could not be made.
+    template <int nP_fit>
+    inline bool faceOnGfTet(const double *phi_s, const int f, const double *nodes, const double *x_ref, const int nQ, double *Df)
+    {
+      const cutpair::P1Tet ps{{phi_s[0], phi_s[1], phi_s[2], phi_s[3]}};
+      cutpair::P1Tet pf{{0.0, 0.0, 0.0, 0.0}};
+      // exactly the plane of face f. Only the plane matters, but the vertex off it goes on the - side: cutclip counts a
+      // zero as positive, so (0,0,0,+) would read as uncut and give no surface, while (0,0,0,-) gives the face itself.
+      pf[f] = -1.0;
+      double J[9];
+      for (int I = 0; I < 3; I++)
+        for (int i = 0; i < 3; i++)
+          J[I * 3 + i] = nodes[(i + 1) * 3 + I] - nodes[I];
+      cutpair::PairFit fit;
+      try
+      {
+        fit.calculate(ps, pf, nP_fit, J);
+      }
+      catch (const std::exception &)
+      {
+        return false;
+      }
+      for (int k = 0; k < nQ; k++)
+        Df[k] = fit.eval(fit.cDfActive, &x_ref[k * 3]);
+      return true;
+    }
+
     // The geometry of the cuts of a mesh, built once by prepare() and read by the residual and the Jacobian alike.
     //
     // For every element: how the solid level set (phi_s, Gamma_s) and the fluid-interface level set (phi_f, Gamma_f) cut
@@ -1145,6 +1177,10 @@ namespace proteus
       };
       inline const CompositeQ *compRegions(proteus_index_t eN) const { return comp_valid_[eN] ? &comp_q_[(std::size_t)comp_slot_[eN] * nQ] : nullptr; }
       inline const double *compDf(proteus_index_t eN) const { return comp_DF_valid_[eN] ? &comp_df_q_[(std::size_t)comp_slot_[eN] * nQ] : nullptr; }
+      // A face of this element lies on Gamma_f and separates A (the neighbour) from B (this element): the fit of that
+      // face's fluid part at the quadrature points (faceOnGfTet), for the face's flux-jump load, which this element
+      // alone carries. Null elsewhere. 3D P1 only.
+      inline const double *faceDf(proteus_index_t eN) const { return face_slot_[eN] >= 0 ? &face_df_q_[(std::size_t)face_slot_[eN] * nQ] : nullptr; }
       // amplitude of the flux-jump lift J*psi on a Gamma_f-cut cell: the per-cell J_f minus the flux jump the
       // solution-jump lift already carries (nonzero only when the solution jump varies over the cell); 0 elsewhere
       inline double fluxLift(proteus_index_t eN) const { return slot_f_[eN] >= 0 ? flux_lift_[slot_f_[eN]] : 0.0; }
@@ -1176,6 +1212,8 @@ namespace proteus
         comp_slot_.assign(nE, -1);
         comp_valid_.assign(nE, 0);
         comp_DF_valid_.assign(nE, 0);
+        face_slot_.assign(nE, -1);
+        face_df_q_.clear();
         gf_s_.clear();
         cf_s_.clear();
         gf_f_.clear();
@@ -1292,6 +1330,44 @@ namespace proteus
             }
             flux_lift_[slot_f_[eN]] = fluxLiftAmplitude(eN, in, phi_f, nodes);
           }
+          // --- a face on Gamma_f (3D P1): phi_f = 0 at the three vertices of face f, > 0 at vertex f (this element is B,
+          // GfF's edge == +1) and < 0 at the neighbour's vertex off the face. The face's flux-jump load goes here.
+          if constexpr (nSpace == 3 && pOrder == 1)
+          {
+            if (icase_f == 0 && gfF(eN).exact.edge == 1 && icase_s != -1)
+            {
+              int f = -1;
+              for (int j = 0; j < 4; j++)
+                if (phi_f[j] > 1.0e-8)
+                  f = j;
+              const proteus_index_t ebN = in.elementBoundaries[eN * nFaces + f];
+              const proteus_index_t e0 = in.elementBoundaryElements[ebN * 2 + 0], e1 = in.elementBoundaryElements[ebN * 2 + 1];
+              const proteus_index_t nb = (e0 == eN) ? e1 : e0;
+              bool separates = false;
+              if (nb >= 0)
+                for (int j = 0; j < 4; j++)
+                {
+                  const proteus_index_t dof = in.l2g[nb * nDOF + j];
+                  bool onFace = false;
+                  for (int m = 0; m < 4; m++)
+                    if (m != f && in.l2g[eN * nDOF + m] == dof)
+                      onFace = true;
+                  if (!onFace)
+                    separates = in.phi_f_nodes[dof] < -1.0e-8;
+                }
+              if (separates)
+              {
+                double ps[4], Df[nQ];
+                for (int j = 0; j < 4; j++)
+                  ps[j] = (icase_s == 0) ? phi_s[j] : 1.0;
+                if (faceOnGfTet<nP_fit>(ps, f, nodes, in.x_ref, nQ, Df))
+                {
+                  face_slot_[eN] = (int)(face_df_q_.size() / nQ);
+                  face_df_q_.insert(face_df_q_.end(), Df, Df + nQ);
+                }
+              }
+            }
+          }
           // --- does the element carry any fluid? (H_s, D_s or D_f nonzero at a quadrature point)
           bool act = false;
           {
@@ -1354,6 +1430,8 @@ namespace proteus
       const double zeros_[nDOF] = {};
       std::vector<CompositeQ> comp_q_; // nQ per element cut by both, in comp_slot_ order
       std::vector<double> comp_df_q_;  // nQ per element cut by both
+      std::vector<int> face_slot_;     // per element: slot in face_df_q_, or -1
+      std::vector<double> face_df_q_;  // nQ per element with a face on Gamma_f (faceDf)
       GfS gf_s_pos_, gf_s_neg_;
       GfF gf_f_pos_, gf_f_neg_;
       cutquadric::SolidFit cf_pos_, cf_neg_;

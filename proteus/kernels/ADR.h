@@ -1176,7 +1176,10 @@ namespace proteus
 							else
 								v_load[i] = ub_test[i];
 						}
-						unfitted::load<nDOF_test_element>(dV, -(jump_flux * D_f_load), v_load, r_loc);
+						// a face of this element lying on Gamma_f (CutGeometry::faceDf): its flux-jump load, carried here once
+						const double *faceDf = geom.faceDf(eN);
+						const double D_load = D_f_load + (faceDf != nullptr ? faceDf[k] : 0.0);
+						unfitted::load<nDOF_test_element>(dV, -(jump_flux * D_load), v_load, r_loc);
 					}
 				}
 				//
