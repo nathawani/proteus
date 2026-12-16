@@ -513,9 +513,12 @@ namespace proteus
 						bb.va_grad[i] = u_grad_trial_trace[i];
 						bb.vb_grad[i] = u_grad_trial_trace[i];
 					}
-				// Which phases does this element actually carry?
-				gp.okA = gp.okA && (icaseF == 0 || icaseF == -1 || icaseF == -2);
-				gp.okB = gp.okB && (icaseF == 0 || icaseF == 1);
+				// Which phases does this element actually carry? An element Gamma_f only touches (at a vertex, edge or
+				// face: exact.corner/edge = -1 all A, +1 all B) has both branches equal to the plain basis, so its other
+				// branch is not that phase's field and must not be compared (same rule as RegionWeights::branches).
+				const int touch = (icaseF == 0) ? geom.gfF(eN).exact.corner + geom.gfF(eN).exact.edge : 0;
+				gp.okA = gp.okA && (icaseF == -1 || icaseF == -2 || (icaseF == 0 && touch <= 0));
+				gp.okB = gp.okB && (icaseF == 1 || (icaseF == 0 && touch >= 0));
 				for (int i = 0; i < nDOF_test_element; i++)
 				{
 					double sa = 0.0, sb = 0.0;
@@ -1735,8 +1738,10 @@ namespace proteus
 							if (gp.okB)
 								unfitted::jumpPenalty<n2>(gp.dS, gamma_h, gp.ju_b, gp.jv_b, r2, nullptr);
 						}
-						else
+						else if (!fctx.immersed)
 							unfitted::jumpPenalty<n2>(gp.dS, gamma_h, gp.ju_c, gp.jv_c, r2, nullptr);
+						// (immersed, and the two elements share no phase: the face lies on Gamma_f, where the normal
+						// derivative genuinely jumps; no penalty)
 						for (int side = 0; side < 2; side++)
 						{
 							const proteus_index_t eN = elementBoundaryElementsArray.data()[ebN * 2 + side];
@@ -2665,7 +2670,7 @@ namespace proteus
 							if (gp.okB)
 								unfitted::jumpPenalty<n2>(gp.dS, gamma_h, 0.0, gp.jv_b, nullptr, J2);
 						}
-						else
+						else if (!fctx.immersed) // (see the residual: a face on Gamma_f gets no penalty)
 							unfitted::jumpPenalty<n2>(gp.dS, gamma_h, 0.0, gp.jv_c, nullptr, J2);
 						for (int eN_side = 0; eN_side < 2; eN_side++)
 						{
