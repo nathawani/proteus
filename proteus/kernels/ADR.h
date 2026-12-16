@@ -80,8 +80,6 @@ namespace proteus
 		// carry fluid, the faces of the face terms) is built once by Geometry::prepare() and read by the residual and the
 		// Jacobian alike; none of it depends on the solution, so it is rebuilt only when the level sets change (see
 		// recomputeIFEMGeometry / invalidateIFEMGeometry on the Python side). Storage is for cut elements only.
-		// the 2D moment fit on a cut triangular face of a tetrahedron (3D SCIFEM); unused in 2D
-		equivalent_polynomials::Simplex<2, 3, nP_edge, nQuadraturePoints_elementBoundary, 1, false> face_gf;
 		using Geometry = unfitted::CutGeometry<GfType, GfTypeS, nSpace, nDOF_trial_element, nQuadraturePoints_element,
 											   nDOF_mesh_trial_element, nQuadraturePoints_elementBoundary, nP_fit>;
 		Geometry geom;
@@ -683,15 +681,12 @@ namespace proteus
 			const double sgn_s = tcFluidMode ? 1.0 : -1.0;
 			for (int pj = 0; pj < nV; pj++)
 			{
-				// the face's vertices: all but pj, ascending (the face parameters of unfitted::faceParams)
+				// the face's vertices: all but pj, ascending
 				int fv[nSpace];
+				unfitted::faceVertices<nSpace>(pj, fv);
 				bool hasNeg = false, hasNonNeg = false;
-				for (int m = 0, n = 0; m < nV; m++)
-					if (m != pj)
-					{
-						fv[n++] = m;
-						(element_phi_f[m] < 0.0 ? hasNeg : hasNonNeg) = true;
-					}
+				for (int m = 0; m < nSpace; m++)
+					(element_phi_f[fv[m]] < 0.0 ? hasNeg : hasNonNeg) = true;
 				if (!(hasNeg && hasNonNeg))
 					continue; // Gamma_f does not cut this face
 				const proteus_index_t ebN_tc = elementBoundaries[eN * nDOF_mesh_trial_element + pj];
@@ -713,38 +708,16 @@ namespace proteus
 					xb_q[kb][2] = zb;
 				}
 				double Wa_q[nQuadraturePoints_elementBoundary], Wb_q[nQuadraturePoints_elementBoundary];
-				if constexpr (nSpace == 2)
 				{
-					// face pj runs from local node (pj+1)%3 (t=0) to (pj+2)%3 (t=1), as in the SCIFEM loop
-					const int n0 = (pj + 1) % 3, n1 = (pj + 2) % 3;
-					double C_a[nP_edge + 1], C_b[nP_edge + 1];
-					equivalent_polynomials::calculate_edge_interval_H<nP_edge>(-element_phi_f[n0], -element_phi_f[n1],
-																			   sgn_s * element_phi_s[n0], sgn_s * element_phi_s[n1], C_a);
-					equivalent_polynomials::calculate_edge_interval_H<nP_edge>(element_phi_f[n0], element_phi_f[n1],
-																			   sgn_s * element_phi_s[n0], sgn_s * element_phi_s[n1], C_b);
-					const double ex0 = element_nodes[n0 * 3 + 0], ey0 = element_nodes[n0 * 3 + 1];
-					const double evx = element_nodes[n1 * 3 + 0] - ex0, evy = element_nodes[n1 * 3 + 1] - ey0;
-					const double elen2 = evx * evx + evy * evy;
-					for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
+					double P[nSpace][3], phis[nSpace], phif[nSpace];
+					for (int m = 0; m < nSpace; m++)
 					{
-						const double t = ((xb_q[kb][0] - ex0) * evx + (xb_q[kb][1] - ey0) * evy) / elen2;
-						Wa_q[kb] = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_a, t);
-						Wb_q[kb] = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_b, t);
-					}
-				}
-				else
-				{
-					double P[3][3], phis3[3], phif3[3];
-					for (int m = 0; m < 3; m++)
-					{
-						phis3[m] = sgn_s * element_phi_s[fv[m]];
-						phif3[m] = element_phi_f[fv[m]];
+						phis[m] = sgn_s * element_phi_s[fv[m]];
+						phif[m] = element_phi_f[fv[m]];
 						for (int I = 0; I < 3; I++)
 							P[m][I] = element_nodes[fv[m] * 3 + I];
 					}
-					double st[nQuadraturePoints_elementBoundary * 2];
-					unfitted::faceParams(P, xb_q, nQuadraturePoints_elementBoundary, st, 2);
-					unfitted::faceTwoCutWeights<nP_edge>(phis3, phif3, st, nQuadraturePoints_elementBoundary, 2, Wa_q, Wb_q);
+					unfitted::faceBranchWeights<nSpace, nP_edge, nQuadraturePoints_elementBoundary>(P, phis, phif, xb_q, Wa_q, Wb_q);
 				}
 				for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
 				{
@@ -1409,7 +1382,7 @@ namespace proteus
 			// C44 phase 2, P1: the two-sided IFEM basis and the flux-jump lift on P1 tetrahedra
 			if (immersed && pOrder != 1)
 				need("immersedBoundary with P2 (the two-sided P2 basis on tetrahedra)", 2);
-			// SCIFEM on triangular faces of P1 tetrahedra is implemented (unfitted::cutFaceWeights); P2 is refused above
+			// SCIFEM on triangular faces of P1 tetrahedra is implemented (unfitted::faceCutWeights); P2 is refused above
 			(void)scifem_switch;
 			(void)scifem_penalty;
 			if (PG)
@@ -1770,7 +1743,7 @@ namespace proteus
 					double xq[2][nQuadraturePoints_elementBoundary][3];
 					unfitted::pairFacePoints<nSpace, nQuadraturePoints_elementBoundary>(ck, fctx, ebN, kmap, xq, h_edge, true);
 					double H_e[nQuadraturePoints_elementBoundary], ImH_e[nQuadraturePoints_elementBoundary];
-					unfitted::faceCutWeights<nSpace, nDOF_trial_element, nQuadraturePoints_elementBoundary, nP_edge>(face_gf, fctx, ebN, xq[0], ImH_e, H_e);
+					unfitted::faceCutWeights<nSpace, nDOF_trial_element, nQuadraturePoints_elementBoundary, nP_edge>(fctx, ebN, xq[0], ImH_e, H_e);
 					for (int k = 0; k < nQuadraturePoints_elementBoundary; k++)
 					{
 						ScifemPoint sp;
@@ -2709,7 +2682,7 @@ namespace proteus
 					double xq[2][nQuadraturePoints_elementBoundary][3];
 					unfitted::pairFacePoints<nSpace, nQuadraturePoints_elementBoundary>(ck, fctx, ebN, kmap, xq, h_edge, true);
 					double H_e[nQuadraturePoints_elementBoundary], ImH_e[nQuadraturePoints_elementBoundary];
-					unfitted::faceCutWeights<nSpace, nDOF_trial_element, nQuadraturePoints_elementBoundary, nP_edge>(face_gf, fctx, ebN, xq[0], ImH_e, H_e);
+					unfitted::faceCutWeights<nSpace, nDOF_trial_element, nQuadraturePoints_elementBoundary, nP_edge>(fctx, ebN, xq[0], ImH_e, H_e);
 					for (int k = 0; k < nQuadraturePoints_elementBoundary; k++)
 					{
 						ScifemPoint sp;
