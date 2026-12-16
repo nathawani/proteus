@@ -1868,6 +1868,49 @@ namespace proteus
       }
     }
 
+    // The parameters (s, t) of the points x[k] (nPts of them, 3 coordinates each) of the triangle P0 P1 P2 in 3D:
+    // x = P0 + s (P1 - P0) + t (P2 - P0). Solved in the least-squares sense (the normal equations of the 3x2 system),
+    // which is exact for points on the face. st receives s, t per point (stride `stride`).
+    inline void faceParams(const double P[3][3], const double (*x)[3], const int nPts, double *st, const int stride)
+    {
+      double v0[3], v1[3];
+      for (int I = 0; I < 3; I++)
+      {
+        v0[I] = P[1][I] - P[0][I];
+        v1[I] = P[2][I] - P[0][I];
+      }
+      const double d00 = v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2], d01 = v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2],
+                   d11 = v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2];
+      const double den = d00 * d11 - d01 * d01;
+      for (int k = 0; k < nPts; k++)
+      {
+        double v2[3];
+        for (int I = 0; I < 3; I++)
+          v2[I] = x[k][I] - P[0][I];
+        const double d20 = v2[0] * v0[0] + v2[1] * v0[1] + v2[2] * v0[2], d21 = v2[0] * v1[0] + v2[1] * v1[1] + v2[2] * v1[2];
+        st[k * stride + 0] = (d11 * d20 - d01 * d21) / den;
+        st[k * stride + 1] = (d00 * d21 - d01 * d20) / den;
+      }
+    }
+
+    // The weights of the two branches on a triangular face cut by both level sets, at nPts points (s, t) of the face's
+    // own parameters (vertices v0 < v1 < v2, as faceParams): Wa = the fit of {phi_s > 0, phi_f < 0}, Wb = the fit of
+    // {phi_s > 0, phi_f > 0}, each of degree nP_edge with int_F W q = int_{region} q for every q of degree <= nP_edge
+    // (cutpair::FacePair: exact clipping of the face by both lines, then a Gram solve). phi_s3, phi_f3: the three vertex
+    // values. To restrict to the solid side instead, pass -phi_s.
+    template <int nP_edge>
+    inline void faceTwoCutWeights(const double *phi_s3, const double *phi_f3, const double *st, const int nPts, const int stride,
+                                  double *Wa, double *Wb)
+    {
+      cutpair::FacePair fp;
+      fp.calculate(cutpair::P1Tri{{phi_s3[0], phi_s3[1], phi_s3[2]}}, cutpair::P1Tri{{phi_f3[0], phi_f3[1], phi_f3[2]}}, nP_edge);
+      for (int k = 0; k < nPts; k++)
+      {
+        Wa[k] = fp.eval(fp.cA, st[k * stride], st[k * stride + 1]);
+        Wb[k] = fp.eval(fp.cB, st[k * stride], st[k * stride + 1]);
+      }
+    }
+
     // 3D SCIFEM: moment-fit weights of the two branches on a triangular face that Gamma_f cuts.
     // H = weight of branch b (phi_f > 0), ImH = weight of branch a (phi_f < 0), at the face quadrature points
     // of side 0 (physical positions xq0), exact for polynomials of degree <= nP_edge. The fit is the 2D
@@ -1876,42 +1919,34 @@ namespace proteus
     // because the map from the reference triangle to the face is affine and the physical weights carry the
     // face area through dS. Face k of a tetrahedron is opposite local node k; its vertices are the other three.
     // face_gf is the caller's 2D fit object (a Simplex on the reference triangle), reused face after face.
-    template <int nSpace, int nDOF, int nFaceQ, class FaceGf>
+    // With an embedded solid (phi_s_nodes not null) each branch is also restricted to the fluid {phi_s > 0}, as the 2D
+    // edge weights are: the fits of the face regions A and B (faceTwoCutWeights) replace the single-cut fit.
+    template <int nSpace, int nDOF, int nFaceQ, int nP_edge, class FaceGf>
     inline void cutFaceWeights(FaceGf &face_gf, const proteus_index_t eN0, const int ebN_local0, const double (*xq0)[3],
-                   const proteus_index_t *u_l2g, const double *mesh_dof, const double *phi_nodes,
+                   const proteus_index_t *u_l2g, const double *mesh_dof, const double *phi_nodes, const double *phi_s_nodes,
                    double *H, double *ImH)
     {
       if constexpr (nSpace == 3)
       {
-        double P[3][3], phi3[3];
+        double P[3][3], phi3[3], phis3[3];
         for (int m = 0; m < 3; m++)
         {
           const int ln = (m < ebN_local0) ? m : m + 1;
           const proteus_index_t dof = u_l2g[eN0 * nDOF + ln];
           phi3[m] = phi_nodes[dof];
+          phis3[m] = phi_s_nodes ? phi_s_nodes[dof] : 1.0;
           for (int I = 0; I < 3; I++)
             P[m][I] = mesh_dof[dof * 3 + I];
         }
-        double v0[3], v1[3];
-        for (int I = 0; I < 3; I++)
-        {
-          v0[I] = P[1][I] - P[0][I];
-          v1[I] = P[2][I] - P[0][I];
-        }
-        const double d00 = v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2], d01 = v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2],
-               d11 = v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2];
-        const double den = d00 * d11 - d01 * d01;
         double xi[nFaceQ * 3];
-        for (int k = 0; k < nFaceQ; k++)
+        faceParams(P, xq0, nFaceQ, xi, 3);
+        if (phi_s_nodes)
         {
-          double v2[3];
-          for (int I = 0; I < 3; I++)
-            v2[I] = xq0[k][I] - P[0][I];
-          const double d20 = v2[0] * v0[0] + v2[1] * v0[1] + v2[2] * v0[2], d21 = v2[0] * v1[0] + v2[1] * v1[1] + v2[2] * v1[2];
-          xi[k * 3 + 0] = (d11 * d20 - d01 * d21) / den;
-          xi[k * 3 + 1] = (d00 * d21 - d01 * d20) / den;
-          xi[k * 3 + 2] = 0.0;
+          faceTwoCutWeights<nP_edge>(phis3, phi3, xi, nFaceQ, 3, ImH, H);
+          return;
         }
+        for (int k = 0; k < nFaceQ; k++)
+          xi[k * 3 + 2] = 0.0;
         static const double ref_nodes[9] = {0., 0., 0., 1., 0., 0., 0., 1., 0.};
         const int icase = face_gf.calculate(phi3, ref_nodes, xi, false);
         for (int k = 0; k < nFaceQ; k++)
@@ -1944,7 +1979,7 @@ namespace proteus
     // parametrization: the two sides' fits are mirror images, moment-equivalent but not pointwise equal, so they must not
     // be mixed. Each branch is intersected with the fluid side {phi_s > 0} (phi_s is 1 without an embedded solid, so this
     // is then exactly the single Gamma_f fit and its complement). 2D: the edge fit along the edge; 3D: the 2D Heaviside
-    // fit on the cut triangle (cutFaceWeights).
+    // fit on the cut triangle, or with a solid the fits of the face regions (cutFaceWeights).
     // face_gf is passed on to cutFaceWeights (3D); nP_edge is the degree of the 2D edge fit.
     template <int nSpace, int nDOF, int nFaceQ, int nP_edge, class FaceGf>
     inline void faceCutWeights(FaceGf &face_gf, const FaceMesh &c, const proteus_index_t ebN, const double (*xq0)[3], double *ImH_e, double *H_e)
@@ -1986,7 +2021,8 @@ namespace proteus
         }
       }
       else
-        cutFaceWeights<nSpace, nDOF, nFaceQ>(face_gf, eN0, ebN_local0, xq0, c.u_l2g, c.mesh_dof, c.phi_f_nodes, H_e, ImH_e);
+        cutFaceWeights<nSpace, nDOF, nFaceQ, nP_edge>(face_gf, eN0, ebN_local0, xq0, c.u_l2g, c.mesh_dof, c.phi_f_nodes,
+                                                     c.embedded ? c.phi_s_nodes : nullptr, H_e, ImH_e);
     }
   } // namespace unfitted
 } // namespace proteus

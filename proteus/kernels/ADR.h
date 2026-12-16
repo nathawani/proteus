@@ -638,32 +638,24 @@ namespace proteus
 			}
 		}
 
-		// The one-sided edge correction on an element cut by both level sets (2D, P1 and P2). Masked root-adjacent edges
-		// leak boundary flux that H_s does not remove (ordinary hat functions vanish there; two-sided branches do not), so it is
-		// added back: on the two Gamma_f-cut (root-adjacent) faces of the element, with the face quadrature and the boundary
-		// evaluation of the two-branch basis, each branch restricted to its piece of the face (its side of Gamma_f, and the
-		// solid side of Gamma_s -- or the fluid side, tcFluidMode) by an edge moment-fit indicator, exact for integrands of
-		// degree <= nP_edge (flux * v: degree 1 for P1, 3 for P2). The term is  tcSgn * W_branch * (mu_branch grad u_branch . n)
-		// * v_branch  per branch: a one-sided consistency term, unfitted::symmetricConsistency with no adjoint part (s = 0),
-		// local DOFs = the element's. With r the residual is added (the branch fields with both lifts, read from the
-		// geometry), with J the Jacobian block (linear in u_dof through the flux only; the lifts are fixed data). r and J
-		// are local (nDOF, nDOF * nDOF); either may be null.
+		// The one-sided face correction on an element cut by both level sets (2D: P1 and P2, on the three edges; 3D: P1, on
+		// the four triangular faces). Masked root-adjacent faces leak boundary flux that H_s does not remove (ordinary hat
+		// functions vanish there; two-sided branches do not), so it is added back: on the faces Gamma_f cuts (those whose
+		// vertices carry both signs of phi_f), with the face quadrature and the boundary evaluation of the two-branch basis,
+		// each branch restricted to its piece of the face (its side of Gamma_f, and the solid side of Gamma_s -- or the
+		// fluid side, tcFluidMode) by a face moment-fit indicator, exact for integrands of degree <= nP_edge (flux * v:
+		// degree 1 for P1, 3 for P2). 2D: the edge-interval fit along the edge; 3D: the fits of the face regions
+		// (unfitted::faceTwoCutWeights, with -phi_s for the solid side). The term is  tcSgn * W_branch * (mu_branch grad
+		// u_branch . n) * v_branch  per branch: a one-sided consistency term, unfitted::symmetricConsistency with no adjoint
+		// part (s = 0), local DOFs = the element's. With r the residual is added (the branch fields with both lifts, read
+		// from the geometry), with J the Jacobian block (linear in u_dof through the flux only; the lifts are fixed data).
+		// r and J are local (nDOF, nDOF * nDOF); either may be null.
 		inline void tripleCutEdge(const unfitted::FaceMesh &c, const proteus_index_t eN, const double *element_phi_f, const double *element_phi_s,
 								  const double *element_nodes, const proteus_index_t *elementBoundaries, const bool tcFluidMode,
 								  const bool tcBoundaryOnly, const double tcSgn, const double mua, const double mub, double *r, double *J)
 		{
 			constexpr int nD = nDOF_trial_element;
-			bool neg[3] = {element_phi_f[0] < 0.0, element_phi_f[1] < 0.0, element_phi_f[2] < 0.0};
-			int cnt_neg = (neg[0] ? 1 : 0) + (neg[1] ? 1 : 0) + (neg[2] ? 1 : 0);
-			int root_i = -1;
-			for (int ii = 0; ii < 3; ii++)
-				if ((neg[ii] && cnt_neg == 1) || (!neg[ii] && cnt_neg == 2))
-				{
-					root_i = ii;
-					break;
-				}
-			if (root_i < 0)
-				return;
+			constexpr int nV = nSpace + 1; // vertices of the simplex = its faces; face pj is opposite vertex pj
 			GfType &gf_f_tc = geom.gfF(eN);
 			// Branch coefficients u_i + JA_i / u_i + JB_i: the solution-jump field (JA/JB, from the geometry) is reconstructed
 			// through the same branch basis as everywhere else in this file, so the true branch value is sum (u_i+JA_i) va_i.
@@ -677,37 +669,86 @@ namespace proteus
 					cuA[ii] = u_ii + JA[ii];
 					cuB[ii] = u_ii + JB[ii];
 				}
+			// grad v . n over the nSpace components, in index order (the order the 2D code always summed in)
+			auto dotn = [](const double *g, const double *n)
+			{
+				double d = g[0] * n[0];
+				for (int I = 1; I < nSpace; I++)
+					d += g[I] * n[I];
+				return d;
+			};
 			// Default (TC_EDGE): the solid pieces {phi_s<0}. triplyCut_edgeFluidSide: the fluid pieces {phi_s>0}, opposite sign.
 			const double sgn_s = tcFluidMode ? 1.0 : -1.0;
-			for (int pj = 0; pj < 3; pj++)
+			for (int pj = 0; pj < nV; pj++)
 			{
-				if (pj == root_i)
-					continue; // the face opposite the root is not cut by Gamma_f
+				// the face's vertices: all but pj, ascending (the face parameters of unfitted::faceParams)
+				int fv[nSpace];
+				bool hasNeg = false, hasNonNeg = false;
+				for (int m = 0, n = 0; m < nV; m++)
+					if (m != pj)
+					{
+						fv[n++] = m;
+						(element_phi_f[m] < 0.0 ? hasNeg : hasNonNeg) = true;
+					}
+				if (!(hasNeg && hasNonNeg))
+					continue; // Gamma_f does not cut this face
 				const proteus_index_t ebN_tc = elementBoundaries[eN * nDOF_mesh_trial_element + pj];
 				if (tcBoundaryOnly && c.eb_elements[ebN_tc * 2 + 1] != -1)
 					continue; // interior face: left to SCIFEM
-				// face pj runs from local node (pj+1)%3 (t=0) to (pj+2)%3 (t=1), as in the SCIFEM loop
-				const int n0 = (pj + 1) % 3, n1 = (pj + 2) % 3;
-				double C_a[nP_edge + 1], C_b[nP_edge + 1];
-				equivalent_polynomials::calculate_edge_interval_H<nP_edge>(-element_phi_f[n0], -element_phi_f[n1],
-																		   sgn_s * element_phi_s[n0], sgn_s * element_phi_s[n1], C_a);
-				equivalent_polynomials::calculate_edge_interval_H<nP_edge>(element_phi_f[n0], element_phi_f[n1],
-																		   sgn_s * element_phi_s[n0], sgn_s * element_phi_s[n1], C_b);
-				const double ex0 = element_nodes[n0 * 3 + 0], ey0 = element_nodes[n0 * 3 + 1];
-				const double evx = element_nodes[n1 * 3 + 0] - ex0, evy = element_nodes[n1 * 3 + 1] - ey0;
-				const double elen2 = evx * evx + evy * evy;
+				// the physical quadrature points of this face, then the branch weights there
+				double xb_q[nQuadraturePoints_elementBoundary][3], n_q[nQuadraturePoints_elementBoundary][3], dS_q[nQuadraturePoints_elementBoundary];
 				for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
 				{
 					const int ebN_local_kb = pj * nQuadraturePoints_elementBoundary + kb;
 					double jac_b[nSpace * nSpace], jacDet_b, jacInv_b[nSpace * nSpace],
-						bJac_b[nSpace * (nSpace - 1)], mT_b[(nSpace - 1) * (nSpace - 1)], mTDS_b, n_b[3], xb, yb, zb;
+						bJac_b[nSpace * (nSpace - 1)], mT_b[(nSpace - 1) * (nSpace - 1)], mTDS_b, xb, yb, zb;
 					ck.calculateMapping_elementBoundary(eN, pj, kb, ebN_local_kb, c.mesh_dof, c.mesh_l2g,
 														c.mesh_trial_trace_ref, c.mesh_grad_trial_trace_ref, c.boundaryJac_ref,
-														jac_b, jacDet_b, jacInv_b, bJac_b, mT_b, mTDS_b, c.normal_ref, n_b, xb, yb, zb);
-					const double dS = mTDS_b * c.dS_ref[kb];
-					const double t = ((xb - ex0) * evx + (yb - ey0) * evy) / elen2;
-					const double Wa = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_a, t);
-					const double Wb = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_b, t);
+														jac_b, jacDet_b, jacInv_b, bJac_b, mT_b, mTDS_b, c.normal_ref, n_q[kb], xb, yb, zb);
+					dS_q[kb] = mTDS_b * c.dS_ref[kb];
+					xb_q[kb][0] = xb;
+					xb_q[kb][1] = yb;
+					xb_q[kb][2] = zb;
+				}
+				double Wa_q[nQuadraturePoints_elementBoundary], Wb_q[nQuadraturePoints_elementBoundary];
+				if constexpr (nSpace == 2)
+				{
+					// face pj runs from local node (pj+1)%3 (t=0) to (pj+2)%3 (t=1), as in the SCIFEM loop
+					const int n0 = (pj + 1) % 3, n1 = (pj + 2) % 3;
+					double C_a[nP_edge + 1], C_b[nP_edge + 1];
+					equivalent_polynomials::calculate_edge_interval_H<nP_edge>(-element_phi_f[n0], -element_phi_f[n1],
+																			   sgn_s * element_phi_s[n0], sgn_s * element_phi_s[n1], C_a);
+					equivalent_polynomials::calculate_edge_interval_H<nP_edge>(element_phi_f[n0], element_phi_f[n1],
+																			   sgn_s * element_phi_s[n0], sgn_s * element_phi_s[n1], C_b);
+					const double ex0 = element_nodes[n0 * 3 + 0], ey0 = element_nodes[n0 * 3 + 1];
+					const double evx = element_nodes[n1 * 3 + 0] - ex0, evy = element_nodes[n1 * 3 + 1] - ey0;
+					const double elen2 = evx * evx + evy * evy;
+					for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
+					{
+						const double t = ((xb_q[kb][0] - ex0) * evx + (xb_q[kb][1] - ey0) * evy) / elen2;
+						Wa_q[kb] = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_a, t);
+						Wb_q[kb] = equivalent_polynomials::evaluate_edge_poly<nP_edge>(C_b, t);
+					}
+				}
+				else
+				{
+					double P[3][3], phis3[3], phif3[3];
+					for (int m = 0; m < 3; m++)
+					{
+						phis3[m] = sgn_s * element_phi_s[fv[m]];
+						phif3[m] = element_phi_f[fv[m]];
+						for (int I = 0; I < 3; I++)
+							P[m][I] = element_nodes[fv[m] * 3 + I];
+					}
+					double st[nQuadraturePoints_elementBoundary * 2];
+					unfitted::faceParams(P, xb_q, nQuadraturePoints_elementBoundary, st, 2);
+					unfitted::faceTwoCutWeights<nP_edge>(phis3, phif3, st, nQuadraturePoints_elementBoundary, 2, Wa_q, Wb_q);
+				}
+				for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
+				{
+					const int ebN_local_kb = pj * nQuadraturePoints_elementBoundary + kb;
+					const double *n_b = n_q[kb];
+					const double dS = dS_q[kb], Wa = Wa_q[kb], Wb = Wb_q[kb];
 					gf_f_tc.set_boundary_quad(ebN_local_kb);
 					unfitted::BranchBasis<nSpace, nD> bb;
 					bb.load(gf_f_tc);
@@ -715,8 +756,8 @@ namespace proteus
 					double fA[nD], fB[nD];
 					for (int kk = 0; kk < nD; kk++)
 					{
-						fA[kk] = mua * (bb.va_grad[kk * nSpace + 0] * n_b[0] + bb.va_grad[kk * nSpace + 1] * n_b[1]);
-						fB[kk] = mub * (bb.vb_grad[kk * nSpace + 0] * n_b[0] + bb.vb_grad[kk * nSpace + 1] * n_b[1]);
+						fA[kk] = mua * dotn(&bb.va_grad[kk * nSpace], n_b);
+						fB[kk] = mub * dotn(&bb.vb_grad[kk * nSpace], n_b);
 					}
 					double fluxA = 0.0, fluxB = 0.0;
 					if (r)
@@ -724,11 +765,11 @@ namespace proteus
 						// the flux summed per node, (u_i + J_i) (grad v_i . n): this order is the reference, kept as it was
 						for (int kk = 0; kk < nD; kk++)
 						{
-							fluxA += cuA[kk] * (bb.va_grad[kk * nSpace + 0] * n_b[0] + bb.va_grad[kk * nSpace + 1] * n_b[1]);
-							fluxB += cuB[kk] * (bb.vb_grad[kk * nSpace + 0] * n_b[0] + bb.vb_grad[kk * nSpace + 1] * n_b[1]);
+							fluxA += cuA[kk] * dotn(&bb.va_grad[kk * nSpace], n_b);
+							fluxB += cuB[kk] * dotn(&bb.vb_grad[kk * nSpace], n_b);
 						}
-						fluxA += fluxLiftJ * (bb.psi_a_grad[0] * n_b[0] + bb.psi_a_grad[1] * n_b[1]);
-						fluxB += fluxLiftJ * (bb.psi_b_grad[0] * n_b[0] + bb.psi_b_grad[1] * n_b[1]);
+						fluxA += fluxLiftJ * dotn(bb.psi_a_grad, n_b);
+						fluxB += fluxLiftJ * dotn(bb.psi_b_grad, n_b);
 						fluxA *= mua;
 						fluxB *= mub;
 					}
@@ -1657,7 +1698,7 @@ namespace proteus
 				// to add back. Without this check TC_EDGE still fires there (icase_f==0 alone
 				// doesn't rule it out), injecting a real, nonzero correction from a "dead" element
 				// into whichever physical dofs it shares with genuinely active neighbors.
-				if (embeddedBoundary && immersedBoundary && (nSpace == 2 && (pOrder == 1 || pOrder == 2)) && icase_f == 0
+				if (embeddedBoundary && immersedBoundary && (nSpace == 2 ? (pOrder == 1 || pOrder == 2) : pOrder == 1) && icase_f == 0
 					&& icase_s != -1)
 				{
 					double r_tc[nDOF_trial_element] = {};
@@ -2581,7 +2622,7 @@ namespace proteus
 				} // i
 				// Jacobian of the correction above: exact 3x3 block, linear in u_dof through
 				// the flux only. Same gate as the residual side, including the icase_s != -1 check.
-				if (embeddedBoundary && immersedBoundary && (nSpace == 2 && (pOrder == 1 || pOrder == 2)) && icase_f == 0
+				if (embeddedBoundary && immersedBoundary && (nSpace == 2 ? (pOrder == 1 || pOrder == 2) : pOrder == 1) && icase_f == 0
 					&& icase_s != -1)
 				{
 					double J_tc[nDOF_trial_element * nDOF_trial_element] = {};
