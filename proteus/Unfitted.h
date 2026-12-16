@@ -99,176 +99,6 @@ namespace proteus
       solveSmallLinearSystem<nSpace>(E, dphi, grad);
     }
 
-    // P2 quadratic basis solver (overload for 6 nodal values)
-    //
-    // Solves the same constraint system as
-    // proteus.ifemBasisCoefficients._solveCoefficients_P2 numerically. va/vb
-    // are full 2D quadratics, so all constraints (nodal interpolation,
-    // interface continuity, flux jump, normal-Laplacian jump) reduce to
-    // linear equations in the 12 coefficients with coefficients that are
-    // plain algebraic functions of (x0,y0,nx,ny,ma,mb) -- the "symbolic
-    // differentiation" in the Python version is just picking off constant
-    // polynomial coefficients, so it never needed to happen at runtime.
-    inline std::array<double, 12> solve_ifem_basis_coefficients(
-        int basis_order,
-        double x0,
-        double y0,
-        double nx,
-        double ny,
-        double ma,
-        double mb,
-        double jf,
-        double Jit00,
-        double Jit01,
-        double Jit10,
-        double Jit11,
-        const std::array<double, 6> &nodal_values)
-    {
-      (void)basis_order; // always 2 for this overload
-      assert(!((x0 == 0.0 && y0 == 0.0) || (x0 == 1.0 && y0 == 0.0) || (x0 == 0.0 && y0 == 1.0)) &&
-             "Interface passes through a triangle vertex");
-      assert(!(x0 > 0.5 && y0 <= 0.5) &&
-             "Invalid interface location for quadratic basis functions (should have been flipped upstream)");
-
-      const double tx = Jit00 * nx + Jit10 * ny;
-      const double ty = Jit01 * nx + Jit11 * ny;
-      const double v1 = nodal_values[0], v2 = nodal_values[1], v3 = nodal_values[2],
-                   v4 = nodal_values[3], v5 = nodal_values[4], v6 = nodal_values[5];
-
-      // unknowns: [a1,a2,a3,a4,a5,a6, b1,b2,b3,b4,b5,b6]
-      double A[144] = {0.0};
-      double rhs[12] = {0.0};
-
-      // c1: va(0,0) = v1
-      A[0 * 12 + 0] = 1.0;
-      rhs[0] = v1;
-
-      // c2: vb(1,0) = v2  (x^2 term is 1 at x=1, so b5 contributes)
-      A[1 * 12 + 6] = 1.0;
-      A[1 * 12 + 7] = 1.0;
-      A[1 * 12 + 10] = 1.0;
-      rhs[1] = v2;
-
-      // c3: vb(0,1) = v3  (y^2 term is 1 at y=1, so b6 contributes)
-      A[2 * 12 + 6] = 1.0;
-      A[2 * 12 + 8] = 1.0;
-      A[2 * 12 + 11] = 1.0;
-      rhs[2] = v3;
-
-      // c4: vb(1/2,0) = v4 if x0<=1/2, else va(1/2,0) = v4
-      if (x0 <= 0.5)
-      {
-        A[3 * 12 + 6] = 1.0;
-        A[3 * 12 + 7] = 0.5;
-        A[3 * 12 + 10] = 0.25;
-      }
-      else
-      {
-        A[3 * 12 + 0] = 1.0;
-        A[3 * 12 + 1] = 0.5;
-        A[3 * 12 + 4] = 0.25;
-      }
-      rhs[3] = v4;
-
-      // c5: vb(1/2,1/2) = v5
-      A[4 * 12 + 6] = 1.0;
-      A[4 * 12 + 7] = 0.5;
-      A[4 * 12 + 8] = 0.5;
-      A[4 * 12 + 9] = 0.25;
-      A[4 * 12 + 10] = 0.25;
-      A[4 * 12 + 11] = 0.25;
-      rhs[4] = v5;
-
-      // c6: vb(0,1/2) = v6 if y0<=1/2, else va(0,1/2) = v6
-      if (y0 <= 0.5)
-      {
-        A[5 * 12 + 6] = 1.0;
-        A[5 * 12 + 8] = 0.5;
-        A[5 * 12 + 11] = 0.25;
-      }
-      else
-      {
-        A[5 * 12 + 0] = 1.0;
-        A[5 * 12 + 2] = 0.5;
-        A[5 * 12 + 5] = 0.25;
-      }
-      rhs[5] = v6;
-
-      // c7: vb(x0,0) - va(x0,0) = 0
-      A[6 * 12 + 0] = -1.0;
-      A[6 * 12 + 1] = -x0;
-      A[6 * 12 + 4] = -x0 * x0;
-      A[6 * 12 + 6] = 1.0;
-      A[6 * 12 + 7] = x0;
-      A[6 * 12 + 10] = x0 * x0;
-
-      // c8: vb(0,y0) - va(0,y0) = 0
-      A[7 * 12 + 0] = -1.0;
-      A[7 * 12 + 2] = -y0;
-      A[7 * 12 + 5] = -y0 * y0;
-      A[7 * 12 + 6] = 1.0;
-      A[7 * 12 + 8] = y0;
-      A[7 * 12 + 11] = y0 * y0;
-
-      // c9: vb(x0/2,y0/2) - va(x0/2,y0/2) = 0
-      A[8 * 12 + 0] = -1.0;
-      A[8 * 12 + 1] = -0.5 * x0;
-      A[8 * 12 + 2] = -0.5 * y0;
-      A[8 * 12 + 3] = -0.25 * x0 * y0;
-      A[8 * 12 + 4] = -0.25 * x0 * x0;
-      A[8 * 12 + 5] = -0.25 * y0 * y0;
-      A[8 * 12 + 6] = 1.0;
-      A[8 * 12 + 7] = 0.5 * x0;
-      A[8 * 12 + 8] = 0.5 * y0;
-      A[8 * 12 + 9] = 0.25 * x0 * y0;
-      A[8 * 12 + 10] = 0.25 * x0 * x0;
-      A[8 * 12 + 11] = 0.25 * y0 * y0;
-
-      // c10: mb*flux_b(x0,0) - ma*flux_a(x0,0) = jf
-      A[9 * 12 + 1] = -ma * tx;
-      A[9 * 12 + 2] = -ma * ty;
-      A[9 * 12 + 3] = -ma * x0 * ty;
-      A[9 * 12 + 4] = -ma * 2.0 * x0 * tx;
-      A[9 * 12 + 7] = mb * tx;
-      A[9 * 12 + 8] = mb * ty;
-      A[9 * 12 + 9] = mb * x0 * ty;
-      A[9 * 12 + 10] = mb * 2.0 * x0 * tx;
-      rhs[9] = jf;
-
-      // c11: mb*flux_b(0,y0) - ma*flux_a(0,y0) = jf
-      A[10 * 12 + 1] = -ma * tx;
-      A[10 * 12 + 2] = -ma * ty;
-      A[10 * 12 + 3] = -ma * y0 * tx;
-      A[10 * 12 + 5] = -ma * 2.0 * y0 * ty;
-      A[10 * 12 + 7] = mb * tx;
-      A[10 * 12 + 8] = mb * ty;
-      A[10 * 12 + 9] = mb * y0 * tx;
-      A[10 * 12 + 11] = mb * 2.0 * y0 * ty;
-      rhs[10] = jf;
-
-      // c12: mb*vb_nn(x0/2,y0/2) - ma*va_nn(x0/2,y0/2) = 0
-      // (va_nn/vb_nn are constant over the element for a quadratic, so the
-      // evaluation point doesn't actually matter)
-      A[11 * 12 + 3] = -ma * 2.0 * tx * ty;
-      A[11 * 12 + 4] = -ma * 2.0 * tx * tx;
-      A[11 * 12 + 5] = -ma * 2.0 * ty * ty;
-      A[11 * 12 + 9] = mb * 2.0 * tx * ty;
-      A[11 * 12 + 10] = mb * 2.0 * tx * tx;
-      A[11 * 12 + 11] = mb * 2.0 * ty * ty;
-
-      double coeffs[12];
-      solveSmallLinearSystem<12>(A, rhs, coeffs);
-
-      std::array<double, 12> out;
-      for (int i = 0; i < 12; ++i)
-      {
-        out[i] = coeffs[i];
-        if (std::isnan(out[i]) || std::isinf(out[i]))
-          throw std::runtime_error("solve_ifem_basis_coefficients (P2) returned NaN or Inf");
-      }
-      return out;
-    }
-
     // The two-sided P1 IFE basis on a simplex in any dimension (triangle, tetrahedron), in closed form.
     //
     // With lambda_k the barycentric coordinates (g_k their constant gradients), phi = sum phi_k lambda_k the P1 level
@@ -283,7 +113,18 @@ namespace proteus
     // mb d(l^b)/dn - ma d(l^a)/dn = 1, n = grad(phi)/|grad(phi)|) is the same with delta -> 0 and c_j -> |grad phi| / D.
     // Nothing here depends on the dimension. The branch gradients sum_k w_k g_k are constant: computed once per element.
     //
-    // The basis exists iff D != 0. D > 0 when no angle between a positive and a negative vertex's faces is obtuse; on an
+    // P2 in any dimension (6 nodes on a triangle, 10 on a tetrahedron), by the same argument one degree up. The cut is the
+    // plane of the vertex values (phi at a mid-edge node is the mean of its two vertices). v^b - v^a is quadratic and
+    // vanishes on the plane, so it is phi * l with l linear (its vertex values l_p are the unknowns). The nodal values
+    // fix branch a for any l: wa_k = U_k - psi_k l(x_k), wb_k = U_k + (phi_k - psi_k) l(x_k), psi_k = max(phi_k, 0) at
+    // every node, as for P1. Two conditions are left, both linear in l:
+    //   flux:  F = (mb - ma) grad(v^a).n + mb |grad phi| l - jf is linear and must vanish on the plane, i.e. F = alpha phi:
+    //          F(x_m) - alpha phi_m = 0 at the d+1 vertices (alpha is one more unknown);
+    //   curvature:  (mb - ma) d2(v^a)/dn2 + 2 mb |grad phi| grad(l).n = 0 (mb d2(v^b)/dn2 = ma d2(v^a)/dn2; both are constant).
+    // That is one (d+2) x (d+2) matrix per element, the same for every basis function and for the lift (U = 0, jf = 1);
+    // only the right-hand side changes. No point of the plane is chosen, so a vertex on the plane needs no care.
+    //
+    // The P1 basis exists iff D != 0. D > 0 when no angle between a positive and a negative vertex's faces is obtuse; on an
     // obtuse simplex D vanishes at one particular contrast. That case throws (ifem_singular_error), in 2D as in 3D. A
     // vertex value |phi_k| <= 1e-8 counts for neither side; the result does not depend on which side it is given.
     struct ifem_singular_error : public std::runtime_error
@@ -300,7 +141,7 @@ namespace proteus
     public:
       using CutFrame = equivalent_polynomials::CutFrame;
 
-      // P1 in any dimension: the closed form (see above); 2D P2: a 12x12 solve per basis function.
+      // P1 and P2 in any dimension: the closed forms above.
       static constexpr bool isP1 = (nP_ifem == nSpace + 1);
 
       // Coefficients of the basis and of the lift for the cut described by `fr`; ma, mb are the coefficients of branch
@@ -317,6 +158,9 @@ namespace proteus
       // current. xi_q holds nPoints permuted reference points (nSpace each, packed).
       inline void evaluate_points(const CutFrame &fr, const double *xi_q, const int nPoints, const bool isBoundary)
       {
+        double g[nSpace + 1][3] = {};
+        if constexpr (!isP1)
+          baryGradients(fr, g);
         for (int q = 0; q < nPoints; q++)
         {
           const double *xi = &xi_q[q * nSpace];
@@ -330,11 +174,7 @@ namespace proteus
           if constexpr (isP1)
             evaluate_p1(xi, va, vb, ga, gb, psi);
           else
-          {
-            calculate_basis(xi, va, vb);
-            calculate_basis_gradients(fr, xi, ga[0], ga[1], ga[2], gb[0], gb[1], gb[2]);
-            calculate_lift(fr, xi, psi);
-          }
+            evaluate_p2(g, xi, va, vb, ga, gb, psi);
         }
         cut = !(fr.edge == -1 || fr.corner == -1 || fr.edge == 1 || fr.corner == 1);
         if (isBoundary)
@@ -346,8 +186,7 @@ namespace proteus
       inline void set_quad(unsigned int q)
       {
         assert(q < nQ);
-        // basis functions already adjusted for inside_out
-        for (int i = 0; i < nP_ifem; i++)
+          for (int i = 0; i < nP_ifem; i++)
         {
           _va_q[i] = _va[q * nP_ifem + i];
           _vb_q[i] = _vb[q * nP_ifem + i];
@@ -408,165 +247,232 @@ namespace proteus
       // the arrays VA()/VB()/VA_x()/... hand straight back to the caller
       double _va_q[nP_ifem] = {}, _vb_q[nP_ifem] = {}, _va_x_q[nP_ifem] = {}, _va_y_q[nP_ifem] = {}, _va_z_q[nP_ifem] = {},
              _vb_x_q[nP_ifem] = {}, _vb_y_q[nP_ifem] = {}, _vb_z_q[nP_ifem] = {};
-      // P1: each branch as its values at the (permuted) nodes, and its constant physical gradient (z is zero in 2D).
-      // Row nP_ifem is the unit flux-jump lift.
-      double _wa[nP_ifem + 1][nSpace + 1] = {}, _wb[nP_ifem + 1][nSpace + 1] = {};
+      // Each branch as its values at the (permuted) nodes: P1 nSpace + 1 of them (= nP_ifem), P2 nP_ifem. Row nP_ifem is
+      // the unit flux-jump lift. P1 also keeps the constant physical gradient of each branch (z is zero in 2D).
+      double _wa[nP_ifem + 1][nP_ifem] = {}, _wb[nP_ifem + 1][nP_ifem] = {};
       double _ga[nP_ifem + 1][3] = {}, _gb[nP_ifem + 1][3] = {};
-      // 2D P2: coefficients in the monomials 1, xi, eta, xi*eta, xi^2, eta^2
-      double _a1[nP_ifem] = {}, _a2[nP_ifem] = {}, _a3[nP_ifem] = {}, _b1[nP_ifem] = {}, _b2[nP_ifem] = {}, _b3[nP_ifem] = {};
-      double _a4[nP_ifem] = {}, _a5[nP_ifem] = {}, _a6[nP_ifem] = {}, _b4[nP_ifem] = {}, _b5[nP_ifem] = {}, _b6[nP_ifem] = {};
-      // unit flux-jump lift: coefficients (same monomial order; 2D P2) and values/gradients
-      // [psi_a, psi_a_x, psi_a_y, psi_a_z, psi_b, psi_b_x, psi_b_y, psi_b_z] at the quadrature points (z is zero in 2D)
-      double _lift_a[6] = {0., 0., 0., 0., 0., 0.}, _lift_b[6] = {0., 0., 0., 0., 0., 0.};
+      // values/gradients [psi_a, psi_a_x, psi_a_y, psi_a_z, psi_b, psi_b_x, psi_b_y, psi_b_z] of the lift at the
+      // quadrature points (z is zero in 2D)
       double _psi[nQ * 8] = {}, _psi_ebq[nEBQ * 8] = {}, _psi_q[8] = {0., 0., 0., 0., 0., 0., 0., 0.};
       double _va[nQ * nP_ifem] = {}, _vb[nQ * nP_ifem] = {};
       double _va_ebq[nEBQ * nP_ifem] = {}, _vb_ebq[nEBQ * nP_ifem] = {};
       double _va_x[nQ * nP_ifem] = {}, _va_y[nQ * nP_ifem] = {}, _va_z[nQ * nP_ifem] = {}, _vb_x[nQ * nP_ifem] = {}, _vb_y[nQ * nP_ifem] = {}, _vb_z[nQ * nP_ifem] = {};
       double _va_x_ebq[nEBQ * nP_ifem] = {}, _va_y_ebq[nEBQ * nP_ifem] = {}, _va_z_ebq[nEBQ * nP_ifem] = {}, _vb_x_ebq[nEBQ * nP_ifem] = {}, _vb_y_ebq[nEBQ * nP_ifem] = {}, _vb_z_ebq[nEBQ * nP_ifem] = {};
 
+      // P2 (see above), in the permuted frame of the cut like P1. The permutation's own mid-edge entries are not read (in
+      // 3D they do not follow the vertices): mid-edge node e of the permuted frame joins permuted vertices p2Edge(e), and
+      // is the element's edge between the original vertices fr.permutation[...] of those two.
       inline void calculate_coefficients_p2(const CutFrame &fr, const double ma, const double mb)
       {
-    assert(nSpace == 2);
-    assert(nSpace + 1 == 3);
-    // fr.normal is the normal after Simplex's inside_out flip; for inside_out the solve below wants the flipped
-    // one and for not inside_out the plain one, i.e. exactly fr.normal
-    double nx = fr.normal[0], ny = fr.normal[1];
-    double Jit00 = fr.inv_Jac[0 * nSpace + 0],
-           Jit01 = fr.inv_Jac[1 * nSpace + 0],
-           Jit10 = fr.inv_Jac[0 * nSpace + 1],
-           Jit11 = fr.inv_Jac[1 * nSpace + 1];
-    double x0 = fr.X_0[0],
-           y0 = fr.X_0[1];
-    const double *vall = nullptr;
-
-
-    switch (nP_ifem)
-    {
-    case 6:
-    {
-      static const double vall_p2[36] = {
-          1., 0., 0., 0., 0., 0.,
-          0., 1., 0., 0., 0., 0.,
-          0., 0., 1., 0., 0., 0.,
-          0., 0., 0., 1., 0., 0.,
-          0., 0., 0., 0., 1., 0.,
-          0., 0., 0., 0., 0., 1.};
-      vall = vall_p2;
-      
-      for (int j = 0; j < 6; j++)
-      {
-        int i = fr.permutation[j];
-        double v[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};//, grad_va[2] = {0.0, 0.0}, grad_vb[2] = {0.0, 0.0}, grad_va_ref[2] = {0.0, 0.0}, grad_vb_ref[2] = {0.0, 0.0};
-
-        v[0] = vall[j * 6 + 0];
-        v[1] = vall[j * 6 + 1];
-        v[2] = vall[j * 6 + 2];
-        v[3] = vall[j * 6 + 3];
-        v[4] = vall[j * 6 + 4];
-        v[5] = vall[j * 6 + 5];
-
-         if (fr.corner || fr.edge)
-        {
-          _a1[i] = v[0];
-            _a2[i] = - 3 * v[0] - v[1] + 4 * v[3];
-            _a3[i] = - 3 * v[0] - v[2] + 4 * v[5];
-            _a4[i] = 4 * v[0] - 4 * v[3] + 4 * v[4] - 4 * v[5];
-            _a5[i] = 2 * v[0] + 2 * v[1] - 4 * v[3];
-            _a6[i] = 2 * v[0] + 2 * v[2] - 4 * v[5];
-          _b1[i] = v[0];
-            _b2[i] = - 3 * v[0] - v[1] + 4 * v[3];
-            _b3[i] = - 3 * v[0] - v[2] + 4 * v[5];
-            _b4[i] = 4 * v[0] - 4 * v[3] + 4 * v[4] - 4 * v[5];
-            _b5[i] = 2 * v[0] + 2 * v[1] - 4 * v[3];
-            _b6[i] = 2 * v[0] + 2 * v[2] - 4 * v[5]; 
-        }
+        constexpr int n = nSpace + 1, N = nP_ifem, m = n + 1;
+        if constexpr (N != n * (n + 1) / 2)
+          throw std::runtime_error("IFEBasis: the two-sided basis is implemented on P1 and P2 simplices only");
         else
         {
-          if (fr.inside_out)
+          double g[n][3] = {};
+          baryGradients(fr, g);
+          int dof[N];
+          p2Dofs(fr, dof);
+          if (fr.corner || fr.edge)
           {
-             const std::array<double, 6> nodal_values = {v[0], v[1], v[2], v[3], v[4], v[5]};
-             const std::array<double, 12> coeffs = solve_ifem_basis_coefficients(
-              2, x0, y0, nx, ny, mb, ma, 0.0, Jit00, Jit01, Jit10, Jit11, nodal_values);
-            
-            _b1[i] = coeffs[0];
-            _b2[i] = coeffs[1];
-            _b3[i] = coeffs[2];
-            _b4[i] = coeffs[3];
-            _b5[i] = coeffs[4];
-            _b6[i] = coeffs[5];
-            _a1[i] = coeffs[6];
-            _a2[i] = coeffs[7];
-            _a3[i] = coeffs[8];
-            _a4[i] = coeffs[9];
-            _a5[i] = coeffs[10];
-            _a6[i] = coeffs[11];
+            // not cut: the ordinary basis, no lift
+            for (int j = 0; j <= N; j++)
+              for (int k = 0; k < N; k++)
+                _wa[j < N ? dof[j] : N][k] = _wb[j < N ? dof[j] : N][k] = (j == k) ? 1.0 : 0.0;
+            return;
           }
-          else
+          // phi and psi at the nodes; lam[k][p]: barycentric coordinate p of node k
+          double phiN[N], psi[N], lam[N][n] = {};
+          for (int k = 0; k < N; k++)
           {
-            const std::array<double, 6> nodal_values = {v[0], v[1], v[2], v[3], v[4], v[5]};
-            const std::array<double, 12> coeffs = solve_ifem_basis_coefficients(
-              2, x0, y0, nx, ny, ma, mb, 0.0, Jit00, Jit01, Jit10, Jit11, nodal_values);
+            if (k < n)
+            {
+              phiN[k] = fr.phi[k];
+              lam[k][k] = 1.0;
+            }
+            else
+            {
+              const int a = p2Edge(k - n, 0), b = p2Edge(k - n, 1);
+              phiN[k] = 0.5 * (fr.phi[a] + fr.phi[b]);
+              lam[k][a] = lam[k][b] = 0.5;
+            }
+            psi[k] = phiN[k] > 0.0 ? phiN[k] : 0.0;
+          }
+          double gphi[3] = {0., 0., 0.}, gg = 0.0;
+          for (int k = 0; k < n; k++)
+            for (int I = 0; I < nSpace; I++)
+              gphi[I] += fr.phi[k] * g[k][I];
+          for (int I = 0; I < nSpace; I++)
+            gg += gphi[I] * gphi[I];
+          const double gn = std::sqrt(gg);
+          // s_k = g_k.n; G[mv][k] = grad(N_k)(x_mv).n at vertex mv; Hn[k] = d2(N_k)/dn2
+          double s[n], G[n][N], Hn[N];
+          for (int k = 0; k < n; k++)
+          {
+            s[k] = 0.0;
+            for (int I = 0; I < nSpace; I++)
+              s[k] += g[k][I] * gphi[I];
+            s[k] = gn > 0.0 ? s[k] / gn : 0.0;
+          }
+          for (int k = 0; k < N; k++)
+          {
+            if (k < n)
+            {
+              for (int mv = 0; mv < n; mv++)
+                G[mv][k] = (mv == k ? 3.0 : -1.0) * s[k];
+              Hn[k] = 4.0 * s[k] * s[k];
+            }
+            else
+            {
+              const int a = p2Edge(k - n, 0), b = p2Edge(k - n, 1);
+              for (int mv = 0; mv < n; mv++)
+                G[mv][k] = 4.0 * ((mv == a ? s[b] : 0.0) + (mv == b ? s[a] : 0.0));
+              Hn[k] = 8.0 * s[a] * s[b];
+            }
+          }
+          // M [l_0 .. l_d, alpha] = r, with v^a's nodal values U - Psi l, Psi[k][p] = psi_k lam[k][p]
+          const double dm = mb - ma;
+          double M[m * m] = {};
+          for (int mv = 0; mv < n; mv++)
+          {
+            for (int p = 0; p < n; p++)
+            {
+              double gp = 0.0;
+              for (int k = 0; k < N; k++)
+                gp += G[mv][k] * psi[k] * lam[k][p];
+              M[mv * m + p] = -dm * gp + (mv == p ? mb * gn : 0.0);
+            }
+            M[mv * m + n] = -fr.phi[mv];
+          }
+          for (int p = 0; p < n; p++)
+          {
+            double hp = 0.0;
+            for (int k = 0; k < N; k++)
+              hp += Hn[k] * psi[k] * lam[k][p];
+            M[n * m + p] = -dm * hp + 2.0 * mb * gn * s[p];
+          }
+          // right-hand sides: column j < N is basis function j (U = e_j, jf = 0), column N the lift (U = 0, jf = 1)
+          double R[m * (N + 1)];
+          for (int j = 0; j <= N; j++)
+          {
+            for (int mv = 0; mv < n; mv++)
+              R[mv * (N + 1) + j] = j < N ? -dm * G[mv][j] : 1.0;
+            R[n * (N + 1) + j] = j < N ? -dm * Hn[j] : 0.0;
+          }
+          if (!(gn > 0.0) || !solveColumns<m, N + 1>(M, R))
+          {
+            std::ostringstream msg;
+            msg << std::setprecision(6) << "the two-sided P2 IFE basis does not exist on this " << (nSpace == 2 ? "triangle" : "tetrahedron")
+                << " (|grad phi| = " << gn << ", ma = " << ma << ", mb = " << mb
+                << "): the flux and curvature conditions are singular for this cut and contrast; use a mesh without obtuse angles "
+                << "(e.g. structured) or a different contrast.";
+            throw ifem_singular_error(msg.str());
+          }
+          for (int j = 0; j <= N; j++)
+          {
+            const int row = j < N ? dof[j] : N;
+            for (int k = 0; k < N; k++)
+            {
+              double l = 0.0;
+              for (int p = 0; p < n; p++)
+                l += lam[k][p] * R[p * (N + 1) + j];
+              const double u = (j == k) ? 1.0 : 0.0;
+              _wa[row][k] = u - psi[k] * l;
+              _wb[row][k] = u + (phiN[k] - psi[k]) * l;
+            }
+          }
+        }
+      }
 
-              _a1[i] = coeffs[0];
-              _a2[i] = coeffs[1];
-              _a3[i] = coeffs[2];
-              _a4[i] = coeffs[3];
-              _a5[i] = coeffs[4];
-              _a6[i] = coeffs[5];
-              _b1[i] = coeffs[6];
-              _b2[i] = coeffs[7];
-              _b3[i] = coeffs[8];
-              _b4[i] = coeffs[9];
-              _b5[i] = coeffs[10];
-              _b6[i] = coeffs[11];
+      // the physical gradients of the barycentric coordinates in the permuted frame: lambda_{k+1} = xi_k, so g_{k+1} is
+      // row k of inv_Jac, and g_0 = -(g_1 + ... + g_d)
+      static inline void baryGradients(const CutFrame &fr, double (*g)[3])
+      {
+        for (int k = 0; k < nSpace; k++)
+          for (int I = 0; I < nSpace; I++)
+          {
+            g[k + 1][I] = fr.inv_Jac[k * nSpace + I];
+            g[0][I] -= g[k + 1][I];
+          }
+      }
+
+      // P2 edges in proteus' local order (FemTools QuadraticOnSimplexWithNodalBasis): edge e is dof nSpace + 1 + e
+      static inline int p2Edge(const int e, const int side)
+      {
+        static constexpr int t2[3][2] = {{0, 1}, {1, 2}, {0, 2}};
+        static constexpr int t3[6][2] = {{0, 1}, {1, 2}, {2, 3}, {0, 2}, {1, 3}, {0, 3}};
+        return nSpace == 2 ? t2[e][side] : t3[e][side];
+      }
+
+      // dof[k]: the element dof of node k of the permuted frame (vertices from the permutation, edges through p2Edge)
+      static inline void p2Dofs(const CutFrame &fr, int *dof)
+      {
+        constexpr int n = nSpace + 1;
+        for (int k = 0; k < n; k++)
+          dof[k] = (int)fr.permutation[k];
+        for (int e = 0; e < nP_ifem - n; e++)
+        {
+          const int a = dof[p2Edge(e, 0)], b = dof[p2Edge(e, 1)];
+          dof[n + e] = -1;
+          for (int f = 0; f < nP_ifem - n; f++)
+            if ((p2Edge(f, 0) == a && p2Edge(f, 1) == b) || (p2Edge(f, 0) == b && p2Edge(f, 1) == a))
+              dof[n + e] = n + f;
+          assert(dof[n + e] >= 0);
+        }
+      }
+
+      // Solve M X = R in place for nR right-hand sides (R is m x nR, row-major; X overwrites R): Gaussian elimination with
+      // partial pivoting on the column-scaled matrix. False if a pivot is below 1e-12 of its column scale (singular).
+      template <int m, int nR>
+      static inline bool solveColumns(double *M, double *R)
+      {
+        double scale[m];
+        for (int c = 0; c < m; c++)
+        {
+          scale[c] = 0.0;
+          for (int r = 0; r < m; r++)
+            scale[c] = std::max(scale[c], std::fabs(M[r * m + c]));
+          if (!(scale[c] > 0.0))
+            return false;
+          for (int r = 0; r < m; r++)
+            M[r * m + c] /= scale[c];
+        }
+        for (int c = 0; c < m; c++)
+        {
+          int piv = c;
+          for (int r = c + 1; r < m; r++)
+            if (std::fabs(M[r * m + c]) > std::fabs(M[piv * m + c]))
+              piv = r;
+          if (!(std::fabs(M[piv * m + c]) > 1.0e-12))
+            return false;
+          if (piv != c)
+          {
+            for (int k = 0; k < m; k++)
+              std::swap(M[c * m + k], M[piv * m + k]);
+            for (int k = 0; k < nR; k++)
+              std::swap(R[c * nR + k], R[piv * nR + k]);
+          }
+          for (int r = c + 1; r < m; r++)
+          {
+            const double f = M[r * m + c] / M[c * m + c];
+            for (int k = c; k < m; k++)
+              M[r * m + k] -= f * M[c * m + k];
+            for (int k = 0; k < nR; k++)
+              R[r * nR + k] -= f * R[c * nR + k];
           }
         }
-      }
-      break;
-    }
-    default:
-      throw std::runtime_error("Simplex::_calculate_coefficients not implemented for order > 2");
-    }
-    // Unit flux-jump lift: zero nodal values, flux jump 1. The solve is linear in (nodal values,
-    // jf), so a basis built with jf != 0 would carry one copy of this function per basis function;
-    // it is kept separate and added once by the caller, scaled by the prescribed jump.
-    for (int i = 0; i < 6; i++)
-    {
-      _lift_a[i] = 0.0;
-      _lift_b[i] = 0.0;
-    }
-    if (!(fr.corner || fr.edge))
-    {
-      // The solver imposes  m_second*dpsi_second/dn_s - m_first*dpsi_first/dn_s = jf  with
-      // n_s = +-level_set_normal, and level_set_normal is the cut tangent rotated by 90 degrees: its
-      // sign follows the order of the cut points, not the direction of phi. (The homogeneous basis
-      // never notices.) In both fr.inside_out branches the physical jump from a (phi<0) to b (phi>0) is
-      // jf*sign(level_set_normal . grad phi), so that sign is passed as jf for a unit jump.
-      // the cut normal before the inside_out flip (the lift sign is defined against it)
-      const double n0[2] = {fr.inside_out ? -fr.normal[0] : fr.normal[0], fr.inside_out ? -fr.normal[1] : fr.normal[1]};
-      const double gphi_ref[2] = {fr.phi[1] - fr.phi[0], fr.phi[2] - fr.phi[0]};
-      double n_dot_gphi = 0.0;
-      for (int I = 0; I < 2; I++)
-      {
-        double g = 0.0;
-        for (int J = 0; J < 2; J++)
-          g += fr.inv_Jac[J * nSpace + I] * gphi_ref[J];
-        n_dot_gphi += g * n0[I];
-      }
-      const double jf_unit = (n_dot_gphi >= 0.0) ? 1.0 : -1.0;
-      double *first = fr.inside_out ? _lift_b : _lift_a, *second = fr.inside_out ? _lift_a : _lift_b;
-      const double m_first = fr.inside_out ? mb : ma, m_second = fr.inside_out ? ma : mb;
-      {
-        const std::array<double, 6> zero = {0., 0., 0., 0., 0., 0.};
-        const std::array<double, 12> c = solve_ifem_basis_coefficients(
-            2, x0, y0, nx, ny, m_first, m_second, jf_unit, Jit00, Jit01, Jit10, Jit11, zero);
-        for (int i = 0; i < 6; i++)
-        {
-          first[i] = c[i];
-          second[i] = c[6 + i];
-        }
-      }
-    }
+        for (int c = m - 1; c >= 0; c--)
+          for (int k = 0; k < nR; k++)
+          {
+            double v = R[c * nR + k];
+            for (int j = c + 1; j < m; j++)
+              v -= M[c * m + j] * R[j * nR + k];
+            R[c * nR + k] = v / M[c * m + c];
+          }
+        for (int c = 0; c < m; c++)
+          for (int k = 0; k < nR; k++)
+            R[c * nR + k] /= scale[c];
+        return true;
       }
 
       // The closed form above. Branch j of the permuted ordering is stored as basis function fr.permutation[j], with
@@ -699,54 +605,68 @@ namespace proteus
         }
       }
 
-      // 2D P2: the branches and the lift as quadratics in the permuted reference coordinates; gradients by inv_Jac^T
-      inline void calculate_lift(const CutFrame &fr, const double *xi, double *psi)
+      // P2 at one point xi of the permuted reference element: values and physical gradients from the P2 shape functions
+      // (vertex k: lambda_k (2 lambda_k - 1), edge (a, b): 4 lambda_a lambda_b) and the stored nodal values
+      inline void evaluate_p2(const double (*g)[3], const double *xi, double *va, double *vb, double *const *ga, double *const *gb, double *psi)
       {
-        const double *c[2] = {_lift_a, _lift_b};
-        for (int s = 0; s < 2; s++)
+        constexpr int n = nSpace + 1, N = nP_ifem;
+        double lambda[n];
+        lambda[0] = 1.0;
+        for (int I = 0; I < nSpace; I++)
         {
-          const double *a = c[s];
-          const double val = a[0] + a[1] * xi[0] + a[2] * xi[1] + a[3] * xi[0] * xi[1] + a[4] * xi[0] * xi[0] + a[5] * xi[1] * xi[1];
-          const double g_ref[2] = {a[1] + a[3] * xi[1] + 2.0 * a[4] * xi[0], a[2] + a[3] * xi[0] + 2.0 * a[5] * xi[1]};
-          double g[2] = {0.0, 0.0};
-          for (int I = 0; I < 2; I++)
-            for (int J = 0; J < 2; J++)
-              g[I] += fr.inv_Jac[J * nSpace + I] * g_ref[J];
-          psi[4 * s + 0] = val;
-          psi[4 * s + 1] = g[0];
-          psi[4 * s + 2] = g[1];
-          psi[4 * s + 3] = 0.0;
+          lambda[I + 1] = xi[I];
+          lambda[0] -= xi[I];
         }
-      }
-
-      inline void calculate_basis(const double *xi, double *va, double *vb)
-      {
-        for (int i = 0; i < nP_ifem; i++)
+        double Nk[N], dN[N][3];
+        for (int k = 0; k < N; k++)
         {
-          va[i] = _a1[i] + _a2[i] * xi[0] + _a3[i] * xi[1] + _a4[i] * xi[0] * xi[1] + _a5[i] * xi[0] * xi[0] + _a6[i] * xi[1] * xi[1];
-          vb[i] = _b1[i] + _b2[i] * xi[0] + _b3[i] * xi[1] + _b4[i] * xi[0] * xi[1] + _b5[i] * xi[0] * xi[0] + _b6[i] * xi[1] * xi[1];
+          if (k < n)
+          {
+            Nk[k] = lambda[k] * (2.0 * lambda[k] - 1.0);
+            for (int I = 0; I < 3; I++)
+              dN[k][I] = (4.0 * lambda[k] - 1.0) * g[k][I];
+          }
+          else
+          {
+            const int a = p2Edge(k - n, 0), b = p2Edge(k - n, 1);
+            Nk[k] = 4.0 * lambda[a] * lambda[b];
+            for (int I = 0; I < 3; I++)
+              dN[k][I] = 4.0 * (lambda[a] * g[b][I] + lambda[b] * g[a][I]);
+          }
         }
-      }
-
-      inline void calculate_basis_gradients(const CutFrame &fr, const double *xi, double *va_x, double *va_y, double *va_z, double *vb_x, double *vb_y, double *vb_z)
-      {
-        for (int i = 0; i < nP_ifem; i++)
+        for (int i = 0; i <= N; i++)
         {
-          const double ga_ref[2] = {_a2[i] + _a4[i] * xi[1] + 2.0 * _a5[i] * xi[0], _a3[i] + _a4[i] * xi[0] + 2.0 * _a6[i] * xi[1]};
-          const double gb_ref[2] = {_b2[i] + _b4[i] * xi[1] + 2.0 * _b5[i] * xi[0], _b3[i] + _b4[i] * xi[0] + 2.0 * _b6[i] * xi[1]};
-          double ga[2] = {0.0, 0.0}, gb[2] = {0.0, 0.0};
-          for (int I = 0; I < 2; I++)
-            for (int J = 0; J < 2; J++)
+          double a = 0.0, b = 0.0, da[3] = {0., 0., 0.}, db[3] = {0., 0., 0.};
+          for (int k = 0; k < N; k++)
+          {
+            a += _wa[i][k] * Nk[k];
+            b += _wb[i][k] * Nk[k];
+            for (int I = 0; I < 3; I++)
             {
-              ga[I] += fr.inv_Jac[J * nSpace + I] * ga_ref[J];
-              gb[I] += fr.inv_Jac[J * nSpace + I] * gb_ref[J];
+              da[I] += _wa[i][k] * dN[k][I];
+              db[I] += _wb[i][k] * dN[k][I];
             }
-          va_x[i] = ga[0];
-          va_y[i] = ga[1];
-          va_z[i] = 0.0;
-          vb_x[i] = gb[0];
-          vb_y[i] = gb[1];
-          vb_z[i] = 0.0;
+          }
+          if (i < N)
+          {
+            va[i] = a;
+            vb[i] = b;
+            for (int I = 0; I < 3; I++)
+            {
+              ga[I][i] = da[I];
+              gb[I][i] = db[I];
+            }
+          }
+          else
+          {
+            psi[0] = a;
+            psi[4] = b;
+            for (int I = 0; I < 3; I++)
+            {
+              psi[1 + I] = da[I];
+              psi[5 + I] = db[I];
+            }
+          }
         }
       }
     };

@@ -357,8 +357,8 @@ namespace equivalent_polynomials
       // The Dirac is a surface measure and must be independent of the caller's node ordering,
       // but C_D above inherits sign(det_Jac) through Jt_dphi_dx (built from Jac). Elements
       // handed in with negative orientation therefore produced a sign-flipped D (test_2D/3D).
-      // Correct the sign here rather than reordering the permutation: the permutation feeds
-      // solve_ifem_basis_coefficients, and reordering it changes the P2 IFEM basis.
+      // Correct the sign here rather than reordering the permutation, which the fits and the IFE
+      // basis read (the basis gives the same functions in any order; the fits' round-off would move).
       if (det_Jac < 0.0 && !p2_cell_flipped)
         for (unsigned int i = 0; i < nDOF; i++)
           C_D[i] = -C_D[i];

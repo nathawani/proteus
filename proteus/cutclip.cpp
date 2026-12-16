@@ -58,18 +58,19 @@ static Arr piecesToArray(const std::vector<std::array<std::array<double, 3>, N>>
 // element), evaluated at up to 64 reference points of one simplex. Test hook for the 2D and 3D basis
 // (C44 phase 2): returns the cut classification, the Heaviside/Dirac fits, VA/VB and their gradients and the
 // unit flux-jump lift at each point, exactly as the kernel reads them through set_quad().
-template <int nSpace>
-static py::dict ifemBasis(const Arr &nodes, const Arr &phi, const Arr &pts, double ma, double mb)
+// P1 (nN = nSpace + 1) or P2 (nN = (nSpace + 1)(nSpace + 2) / 2: vertices, then the edge midpoints in proteus' order).
+template <int nSpace, int nN>
+static py::dict ifemBasisN(const Arr &nodes, const Arr &phi, const Arr &pts, double ma, double mb)
 {
-  constexpr int nN = nSpace + 1, NQ = 64;
+  constexpr int NQ = 64;
   if (nodes.ndim() != 2 || nodes.shape(0) != nN || nodes.shape(1) != 3)
-    throw std::invalid_argument("nodes must be (nSpace+1, 3)");
+    throw std::invalid_argument("nodes must be (n, 3), n the number of nodes");
   if (phi.ndim() != 1 || phi.shape(0) != nN)
-    throw std::invalid_argument("phi must be (nSpace+1,)");
+    throw std::invalid_argument("phi must be (n,)");
   if (pts.ndim() != 2 || pts.shape(1) != 3 || pts.shape(0) > NQ)
     throw std::invalid_argument("pts must be (m <= 64, 3) reference points");
   const int m = (int)pts.shape(0);
-  using S = proteus::unfitted::IFEFunctions<nSpace, nN, 3, NQ, NQ>;
+  using S = proteus::unfitted::IFEFunctions<nSpace, nN, (nN == nSpace + 1 ? 3 : 4), NQ, NQ>;
   std::unique_ptr<S> sx(new S());
   std::vector<double> xi(NQ * 3, 0.0);
   for (int q = 0; q < m; ++q)
@@ -130,6 +131,15 @@ static py::dict ifemBasis(const Arr &nodes, const Arr &phi, const Arr &pts, doub
   out["vb_grad"] = gb;
   out["psi"] = psi;
   return out;
+}
+
+// The element's order from the number of nodes: P1 or P2
+template <int nSpace>
+static py::dict ifemBasis(const Arr &nodes, const Arr &phi, const Arr &pts, double ma, double mb)
+{
+  if (phi.ndim() == 1 && phi.shape(0) == (nSpace + 1) * (nSpace + 2) / 2)
+    return ifemBasisN<nSpace, (nSpace + 1) * (nSpace + 2) / 2>(nodes, phi, pts, ma, mb);
+  return ifemBasisN<nSpace, nSpace + 1>(nodes, phi, pts, ma, mb);
 }
 
 // The composite weights of a tetrahedron cut by both level sets, as the ADR kernel tabulates them (unfitted::compositeTet):
