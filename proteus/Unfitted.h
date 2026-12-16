@@ -35,7 +35,7 @@ namespace proteus
 {
   namespace unfitted
   {
-    // ---- small dense solves for the two-sided basis coefficients (2D) ---------------------------------------------
+    // ---- small dense solves (the 2D two-sided basis coefficients, P1 gradients) -------------------------------------
     // (formerly ifemBasisCoefficients_wrapper.h)
 
     // Solve A*x = b for a small, fixed-size N x N system via Gauss-Jordan
@@ -82,6 +82,21 @@ namespace proteus
       }
       for (int i = 0; i < N; i++)
         x[i] = b[i];
+    }
+
+    // The gradient of the P1 interpolant of the vertex values phi on a simplex (nSpace + 1 vertices, 3 coordinates each
+    // in nodes): solves E g = dphi, with E's rows the edges from vertex 0 and dphi_k = phi_{k+1} - phi_0.
+    template <int nSpace>
+    inline void p1Gradient(const double *nodes, const double *phi, double *grad)
+    {
+      double E[nSpace * nSpace], dphi[nSpace];
+      for (int k = 0; k < nSpace; k++)
+      {
+        dphi[k] = phi[k + 1] - phi[0];
+        for (int I = 0; I < nSpace; I++)
+          E[k * nSpace + I] = nodes[(k + 1) * 3 + I] - nodes[I];
+      }
+      solveSmallLinearSystem<nSpace>(E, dphi, grad);
     }
 
     // P1 linear basis solver (overload for 3 nodal values)
@@ -1595,44 +1610,13 @@ namespace proteus
           return fluxLiftJ;
         // unit normal of Gamma_f in the cell, from phi_f < 0 to phi_f > 0: grad of the linear interpolant
         double nf[3] = {0.0, 0.0, 0.0};
-        if constexpr (nSpace == 2)
-        {
-          const double ex0 = nodes[3] - nodes[0], ey0 = nodes[4] - nodes[1];
-          const double ex1 = nodes[6] - nodes[0], ey1 = nodes[7] - nodes[1];
-          const double dp0 = phi_f[1] - phi_f[0], dp1 = phi_f[2] - phi_f[0];
-          const double det = ex0 * ey1 - ex1 * ey0;
-          nf[0] = (dp0 * ey1 - dp1 * ey0) / det;
-          nf[1] = (ex0 * dp1 - ex1 * dp0) / det;
-        }
-        else
-        {
-          // E g = dp with E's rows the edge vectors from node 0: g = E^{-1} dp by cofactors
-          double E[3][3], dp[3];
-          for (int k = 0; k < 3; k++)
-          {
-            dp[k] = phi_f[k + 1] - phi_f[0];
-            for (int I = 0; I < 3; I++)
-              E[k][I] = nodes[(k + 1) * 3 + I] - nodes[I];
-          }
-          const double det = E[0][0] * (E[1][1] * E[2][2] - E[1][2] * E[2][1]) -
-                             E[0][1] * (E[1][0] * E[2][2] - E[1][2] * E[2][0]) +
-                             E[0][2] * (E[1][0] * E[2][1] - E[1][1] * E[2][0]);
-          for (int I = 0; I < 3; I++)
-          {
-            // Cramer: replace column I of E by dp
-            double M[3][3];
-            for (int k = 0; k < 3; k++)
-              for (int J = 0; J < 3; J++)
-                M[k][J] = (J == I) ? dp[k] : E[k][J];
-            nf[I] = (M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) -
-                     M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
-                     M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0])) / det;
-          }
-        }
-        const double nnorm = std::sqrt(nf[0] * nf[0] + nf[1] * nf[1] + nf[2] * nf[2]);
-        nf[0] /= nnorm;
-        nf[1] /= nnorm;
-        nf[2] /= nnorm;
+        p1Gradient<nSpace>(nodes, phi_f, nf);
+        double nnorm = 0.0;
+        for (int I = 0; I < nSpace; I++)
+          nnorm += nf[I] * nf[I];
+        nnorm = std::sqrt(nnorm);
+        for (int I = 0; I < nSpace; I++)
+          nf[I] /= nnorm;
         GfF &gfj = gfF(eN);
         auto jhFluxJump = [&](int k)
         {
