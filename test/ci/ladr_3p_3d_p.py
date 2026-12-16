@@ -54,6 +54,10 @@ opts = Context.Options([
     ("solidRadius", 0.35, "radius of the sphere"),
     ("solidNormal", (1.0, -0.5, 0.3), "normal of the plane solid (normalized), pointing into the fluid"),
     ("solidOffset", 0.1, "the plane solid is n_s.x < solidOffset"),
+    ("interfacePlane", None, "(a, b, c, d): Gamma_f is a.x + d = 0 with phi_f = (a.x + d)/|a|, in place of interfaceNormal "
+     "and interfaceOffset. With dyadic a, d the mesh nodes get exact values (an exact zero stays zero): this places a cut "
+     "configuration on chosen nodes"),
+    ("solidPlane", None, "(a, b, c, d): the plane solid is a.x + d < 0, phi_s = (a.x + d)/|a| (as interfacePlane)"),
     ("test1fluxJump", 0.0, "test 1.0: constant flux jump"),
     ("test1solutionJump", 0.0, "test 1.0: constant solution jump"),
     ("test21fluxJump", 0.2, "test 2.1: constant flux jump [mu du/dn]"),
@@ -88,7 +92,7 @@ from proteus import MeshTools
 MeshTools.getMeshOptions(domain).nLayersOfOverlapForParallel = 2  # ghost penalty and SCIFEM face terms
 
 # --- Gamma_f and its frame (d, t1, t2) ------------------------------------------------------------------------------
-n_f = numpy.array(opts.interfaceNormal, float)
+n_f = numpy.array(opts.interfaceNormal if opts.interfacePlane is None else opts.interfacePlane[:3], float)
 n_f /= numpy.linalg.norm(n_f)
 _e = numpy.array([1.0, 0.0, 0.0]) if abs(n_f[0]) < 0.9 else numpy.array([0.0, 1.0, 0.0])
 t_1 = numpy.cross(n_f, _e)
@@ -97,8 +101,19 @@ t_2 = numpy.cross(n_f, t_1)
 c_f = opts.interfaceOffset
 
 
-def interface_d(x):
-    return float(numpy.dot(n_f, x[:3])) - c_f
+def _exact_plane(plane):
+    """x -> (a.x + d)/|a|: the dot product is exact for dyadic data, and the division keeps every sign and zero."""
+    a, d = numpy.array(plane[:3], float), float(plane[3])
+    na = float(numpy.linalg.norm(a))
+    return lambda x: (float(a[0] * x[0] + a[1] * x[1] + a[2] * x[2]) + d) / na
+
+
+if opts.interfacePlane is None:
+    def interface_d(x):
+        return float(numpy.dot(n_f, x[:3])) - c_f
+else:
+    interface_d = _exact_plane(opts.interfacePlane)
+    c_f = -float(opts.interfacePlane[3]) / float(numpy.linalg.norm(opts.interfacePlane[:3]))
 
 
 def interface_t(x):
@@ -220,8 +235,9 @@ fOfX = {0: f}
 
 # --- the solid -----------------------------------------------------------------------------------------------------
 solidCenter = c_f * n_f   # on Gamma_f, so the sphere straddles it
-n_s = numpy.array(opts.solidNormal, float)
+n_s = numpy.array(opts.solidNormal if opts.solidPlane is None else opts.solidPlane[:3], float)
 n_s /= numpy.linalg.norm(n_s)
+_solid_plane = None if opts.solidPlane is None else _exact_plane(opts.solidPlane)
 
 
 def solid_sdf_sphere(x, t):
@@ -235,6 +251,8 @@ def solid_sdf_sphere(x, t):
 def solid_sdf_plane(x, t):
     """phi_s = n_s.x - solidOffset: the solid is the half-space n_s.x < solidOffset. Both cuts are planes, so the triply-cut
     cells line up along one straight line and the geometry is exact: what remains is scheme error."""
+    if _solid_plane is not None:
+        return _solid_plane(x), tuple(n_s)
     return float(numpy.dot(n_s, x[:3])) - opts.solidOffset, tuple(n_s)
 
 
