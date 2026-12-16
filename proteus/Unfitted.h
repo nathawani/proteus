@@ -1307,26 +1307,17 @@ namespace proteus
               const proteus_index_t ebN = in.elementBoundaries[eN * nFaces + f];
               if (in.elementBoundaryElements[ebN * 2 + 1] == -1)
                 continue;
-              if (nSpace == 2)
-              {
-                // indexing convention for P1/P2 triangles: the face opposite vertex f joins vertices (f+1)%3 and (f+2)%3
-                if (phi_f[(f + 1) % 3] * phi_f[(f + 2) % 3] < 0.0)
-                  ifem.push_back(ebN);
-              }
-              else
-              {
-                // a triangular face Gamma_f cuts: its three vertices (all but the opposite node) carry both signs. Decided
-                // from the face's own vertex values, so both elements, and both ranks, agree.
-                double fmin = 1.0e300, fmax = -1.0e300;
-                for (int m = 0; m < 4; m++)
-                  if (m != f)
-                  {
-                    fmin = std::min(fmin, phi_f[m]);
-                    fmax = std::max(fmax, phi_f[m]);
-                  }
-                if (fmin < 0.0 && fmax > 0.0)
-                  ifem.push_back(ebN);
-              }
+              // a face Gamma_f cuts: its vertices (all but the opposite one, f) carry both signs. Decided from the face's
+              // own vertex values, so both elements, and both ranks, agree.
+              double fmin = 1.0e300, fmax = -1.0e300;
+              for (int m = 0; m < nSpace + 1; m++)
+                if (m != f)
+                {
+                  fmin = std::min(fmin, phi_f[m]);
+                  fmax = std::max(fmax, phi_f[m]);
+                }
+              if (fmin < 0.0 && fmax > 0.0)
+                ifem.push_back(ebN);
             }
             flux_lift_[slot_f_[eN]] = fluxLiftAmplitude(eN, in, phi_f, nodes);
           }
@@ -1689,27 +1680,21 @@ namespace proteus
         for (int i = 0; i < nDOF; i++)
         {
           va[i] = gf.VA(i);
-          va_grad[i * nSpace + 0] = gf.VA_x(i);
-          va_grad[i * nSpace + 1] = gf.VA_y(i);
           vb[i] = gf.VB(i);
-          vb_grad[i * nSpace + 0] = gf.VB_x(i);
-          vb_grad[i * nSpace + 1] = gf.VB_y(i);
-          if constexpr (nSpace == 3)
+          // component I of the gradients (the fit objects hand them out as _x, _y, _z); the loop unrolls and the
+          // choice folds at compile time. (A temporary 3-array here cost 9% of the 3D residual: it blocked inlining.)
+          for (int I = 0; I < nSpace; I++)
           {
-            va_grad[i * nSpace + 2] = gf.VA_z(i);
-            vb_grad[i * nSpace + 2] = gf.VB_z(i);
+            va_grad[i * nSpace + I] = I == 0 ? gf.VA_x(i) : I == 1 ? gf.VA_y(i) : gf.VA_z(i);
+            vb_grad[i * nSpace + I] = I == 0 ? gf.VB_x(i) : I == 1 ? gf.VB_y(i) : gf.VB_z(i);
           }
         }
         psi_a = gf.PSIA();
         psi_b = gf.PSIB();
-        psi_a_grad[0] = gf.PSIA_x();
-        psi_a_grad[1] = gf.PSIA_y();
-        psi_b_grad[0] = gf.PSIB_x();
-        psi_b_grad[1] = gf.PSIB_y();
-        if constexpr (nSpace == 3)
+        for (int I = 0; I < nSpace; I++)
         {
-          psi_a_grad[2] = gf.PSIA_z();
-          psi_b_grad[2] = gf.PSIB_z();
+          psi_a_grad[I] = I == 0 ? gf.PSIA_x() : I == 1 ? gf.PSIA_y() : gf.PSIA_z();
+          psi_b_grad[I] = I == 0 ? gf.PSIB_x() : I == 1 ? gf.PSIB_y() : gf.PSIB_z();
         }
       }
       // value and gradient of the field with nodal coefficients c on branch a / branch b

@@ -597,12 +597,11 @@ namespace proteus
 				const double *va = bb.va, *vb = bb.vb, *va_grad = bb.va_grad, *vb_grad = bb.vb_grad;
 				for (int i = 0; i < nDOF_test_element; i++)
 				{
-					double fta = va_grad[i * nSpace + 0] * normal[0] + va_grad[i * nSpace + 1] * normal[1];
-					double ftb = vb_grad[i * nSpace + 0] * normal[0] + vb_grad[i * nSpace + 1] * normal[1];
-					if constexpr (nSpace == 3)
+					double fta = 0.0, ftb = 0.0;
+					for (int I = 0; I < nSpace; I++)
 					{
-						fta += va_grad[i * nSpace + 2] * normal[2];
-						ftb += vb_grad[i * nSpace + 2] * normal[2];
+						fta += va_grad[i * nSpace + I] * normal[I];
+						ftb += vb_grad[i * nSpace + I] * normal[I];
 					}
 					const int l = eN_side * nDOF_test_element + i;
 					p.jv_a[l] = v_sign * va[i];
