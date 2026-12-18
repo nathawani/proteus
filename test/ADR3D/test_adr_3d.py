@@ -377,18 +377,20 @@ def test_p1_immersed_plane_two_ranks_match_serial(tmp_path):
 
 
 SCIFEM = "scifem=1.0 scifemPenalty=10.0"
-IFEM_SCIFEM_PLANE_L2 = {10.0: [3.66983450782109102e-02, 9.03573535578436164e-03, 2.34186492160958545e-03, 6.17740313962773400e-04],
-                        1000.0: [3.37869233267889812e-02, 8.79494815923208099e-03, 2.63388253074005926e-03, 1.17265913688247752e-03]}
+IFEM_SCIFEM_PLANE_L2 = {10.0: [3.67614336830662178e-02, 9.01203070995861867e-03, 2.22750658180654844e-03, 5.63687990690743958e-04],
+                        1000.0: [3.38018803170758164e-02, 8.56496154046604632e-03, 2.35457393564925208e-03, 1.00779921157897068e-03]}
 IFEM_SCIFEM_SPHERE_L2 = {10.0: [1.61503769780517101e-02, 8.47620060428019503e-03, 2.59021131275304203e-03, 6.78877414369735070e-04],
                          1000.0: [8.19725414710156634e-03, 8.75073991203536954e-03, 2.64772024283712682e-03, 6.88329959911526245e-04]}
 
 
 @pytest.mark.parametrize("mub", [10.0, 1000.0])
 def test_p1_immersed_scifem_plane(mub, tmp_path):
-    """SCIFEM consistency terms + interior penalty (gamma = 10) on the cut triangular faces, plane n.x = 0.45.
-    mub = 10 reaches rate 2 (2.02, 1.95, 1.92); mub = 1000, which does not converge without the face terms,
-    now converges (rates 1.94, 1.74, 1.17: it flattens at the finest pair, where the plane leaves the cube and
-    the exterior cut faces carry no consistency term, as in 2D)."""
+    """SCIFEM consistency terms + interior penalty (gamma = 10) on the cut triangular faces, plane n.x = 0.45, and the
+    one-sided consistency term on the outer-boundary faces the plane cuts. mub = 10 reaches rate 2 (2.03, 2.02, 1.98);
+    mub = 1000, which does not converge without the face terms, converges at 1.98, 1.86, 1.22: these meshes are still
+    pre-asymptotic at this contrast (the IFE constants grow with mub/mua; the smooth-source case reaches 2.35 at
+    refinement 5), and this case's source jumps across the plane, so the values are pinned and only the first rates
+    asserted."""
     l2 = [_run("refinement={0} pOrder=1 cut=\"ifem_plane\" mub={1} {2}".format(r, mub, SCIFEM), cwd=tmp_path)["L2"] for r in range(4)]
     rates = [np.log2(l2[i] / l2[i + 1]) for i in range(3)]
     if mub == 10.0:
@@ -419,9 +421,101 @@ def test_p1_immersed_scifem_two_ranks_match_serial(tmp_path):
     np.testing.assert_allclose([par["L2"], par["Linfty"]], [serial["L2"], serial["Linfty"]], rtol=1e-8)
 
 
+# --- P2, the immersed interface alone (S2) -----------------------------------------------------------------------------
+# The two-sided P2 IFE basis on tetrahedra (unfitted::IFEBasis), SCIFEM on the cut faces and the one-sided consistency term
+# on the outer-boundary faces the plane cuts. qOrder 8 (the 45-point rule) gives the moment fits degree 4. The cases are
+# described in test/ci/ladr_ss_3d_p.py: ifem_pq lies in the P2 IFE space, ifem_smooth has a source that does not jump
+# across the plane (a jumping source costs the fits their exactness on cut elements).
+P2_IFEM = "pOrder=2 qOrder=8 scifem=1.0 scifemPenalty=10.0"
+P2_SMOOTH_L2 = {10.0: [1.80941985457626245e-03, 2.38986690838090135e-04, 3.06636442408498775e-05],
+                1000.0: [1.69636205814456646e-02, 1.18079213009069121e-03, 1.11617234551584886e-04]}
+P2_SMOOTH_H1 = {10.0: [4.41756052648734562e-02, 1.08678805824868937e-02, 2.71201944447324247e-03],
+                1000.0: [4.91815194848681581e-01, 9.82871392347939438e-02, 1.76489578243009503e-02]}
+P2_SPHERE_L2 = [7.54512520542373333e-03, 6.68374539407669537e-03, 1.75071017954807101e-03]
+
+
+@pytest.mark.parametrize("extra", ["mub=10.0 refinement=0", "mub=10.0 refinement=1", "mub=10.0 refinement=2",
+                                   "mub=1000.0 refinement=1", "mua=1.0 mub=1.0 refinement=1",
+                                   "mub=10.0 refinement=1 fluxJump=0.5 solJump=0.3"])
+def test_p2_immersed_reproduces_a_solution_in_the_p2_ife_space(extra, tmp_path):
+    """ifem_pq is piecewise quadratic with u, mu du/dn and mu d2u/dn2 continuous (up to the jumps): it lies in the P2
+    IFE space, so every term is consistent on it, including the boundary-face term where the plane leaves the cube."""
+    out = _run("cut=\"ifem_pq\" {0} {1}".format(P2_IFEM, extra), cwd=tmp_path)
+    assert out["L2"] < 1e-12 and out["Linfty"] < 1e-10 and out["H1"] < 1e-10, out
+
+
+def test_p2_immersed_is_not_exact_without_scifem(tmp_path):
+    """Without the face terms the nonconforming P2 IFE space is not consistent for mua != mub (as in 2D)."""
+    out = _run("refinement=1 pOrder=2 qOrder=8 cut=\"ifem_pq\" mub=10.0", cwd=tmp_path)
+    assert out["L2"] > 1e-5, out
+
+
+@pytest.mark.parametrize("mub", [10.0, 1000.0])
+def test_p2_immersed_plane_converges_at_rate_three(mub, tmp_path):
+    """ifem_smooth: L2 rate 3 and broken-H1 rate 2 (mub = 10: 2.92, 2.96 / 2.02, 2.00; mub = 1000: 3.84, 3.40 / 2.32, 2.48)."""
+    runs = [_run("refinement={0} cut=\"ifem_smooth\" mub={1} {2}".format(r, mub, P2_IFEM), cwd=tmp_path) for r in range(3)]
+    l2, h1 = [o["L2"] for o in runs], [o["H1"] for o in runs]
+    assert all(np.log2(l2[i] / l2[i + 1]) >= 2.9 for i in range(2)), l2
+    assert all(np.log2(h1[i] / h1[i + 1]) >= 1.95 for i in range(2)), h1
+    np.testing.assert_allclose(l2, P2_SMOOTH_L2[mub], rtol=1e-5)
+    np.testing.assert_allclose(h1, P2_SMOOTH_H1[mub], rtol=1e-5)
+
+
+def test_p2_immersed_jump_lifts_add_no_error(tmp_path):
+    """A flux jump (through the flux-jump lift) and a solution jump (through the nodal lift) leave the error unchanged."""
+    base = _run("refinement=1 cut=\"ifem_smooth\" mub=10.0 " + P2_IFEM, cwd=tmp_path)["L2"]
+    for jump in ("fluxJump=2.0", "solJump=0.7"):
+        out = _run("refinement=1 cut=\"ifem_smooth\" mub=10.0 {0} {1}".format(jump, P2_IFEM), cwd=tmp_path)["L2"]
+        assert abs(out - base) < 1e-9 * base, (jump, out, base)
+
+
+def test_p2_immersed_sphere_converges(tmp_path):
+    """Curved interface (r = 0.3, mub = 10) with planar cuts: the geometry error caps P2 at rate 2 (1.93 from refinement 1
+    to 2, 2.06 from 2 to 3: L2 4.18611368512453077e-04 at refinement 3, left out because it takes minutes)."""
+    l2 = [_run("refinement={0} cut=\"ifem_sphere\" mub=10.0 {1}".format(r, P2_IFEM), cwd=tmp_path)["L2"] for r in range(3)]
+    assert np.log2(l2[1] / l2[2]) >= 1.85, l2
+    np.testing.assert_allclose(l2, P2_SPHERE_L2, rtol=1e-5)
+
+
+@pytest.mark.parametrize("order", [1, 2])
+def test_immersed_jacobian_is_the_derivative_of_the_residual(order, tmp_path, monkeypatch):
+    """The problem is linear, so r(u2) - r(u1) = J (u2 - u1): every immersed term's Jacobian (the two-sided basis, the
+    jump lifts, SCIFEM and the boundary-face term) matches its residual."""
+    monkeypatch.chdir(tmp_path)
+    extra = P2_IFEM if order == 2 else "pOrder=1 " + SCIFEM
+    so, p, n, opts = _setup("ifem_smooth", "{0} mub=10.0 fluxJump=2.0 solJump=0.7".format(extra))
+    ns = NumericalSolution.NS_base(so, [p], [n], so.sList, opts)
+    ns.calculateSolution("adr3d_jacobian")
+    lm = ns.modelList[0].levelModelList[-1]
+    rng = np.random.default_rng(0)
+    ndof = lm.u[0].dof.shape[0]
+    u1 = lm.u[0].dof.copy()
+    u2 = u1 + rng.standard_normal(ndof)
+    r1, r2 = np.zeros(ndof), np.zeros(ndof)
+    lm.getResidual(u1, r1)
+    lm.getResidual(u2, r2)
+    du = lm.u[0].dof - u1          # getResidual resets the strong Dirichlet dofs to their data: use what it saw
+    lm.getJacobian(lm.jacobian)
+    rowptr, colind, nzval = lm.jacobian.getCSRrepresentation()
+    Jdu = np.array([np.dot(nzval[rowptr[i]:rowptr[i + 1]], du[colind[rowptr[i]:rowptr[i + 1]]]) for i in range(ndof)])
+    np.testing.assert_allclose(r2 - r1, Jdu, rtol=0, atol=1e-10 * np.abs(Jdu).max())
+
+
+@pytest.mark.skipif(MPIEXEC is None, reason="mpiexec not available")
+@pytest.mark.skipif(DIRECT_SOLVER is None, reason="PETSc has no parallel direct solver")
+def test_p2_immersed_two_ranks_match_serial(tmp_path):
+    ctx = "refinement=1 cut=\"ifem_smooth\" mub=10.0 fluxJump=2.0 " + P2_IFEM
+    serial = _run(ctx, cwd=tmp_path)
+    petsc = ("-mat_partitioning_type current -ksp_type preonly -pc_type lu "
+             "-pc_factor_mat_solver_type " + str(DIRECT_SOLVER))
+    par = _run(ctx + " usePetsc=True", ranks=2, cwd=tmp_path, PETSC_OPTIONS=petsc)
+    assert par["ranks"] == 2
+    np.testing.assert_allclose([par["L2"], par["Linfty"]], [serial["L2"], serial["Linfty"]], rtol=1e-8)
+
+
 # The cut-cell features still refused in 3D, the C44 phase that is to add them, and the options that ask for them. P1
-# has Robin and the hybrid (embedded + immersed) since C44 phase 3 (test/IFEM/test_ifem_3p_3d.py runs them); they are
-# still refused with P2 (the two-sided P2 basis on tetrahedra does not exist), so they are checked on P2 here.
+# has Robin and the hybrid (embedded + immersed) since C44 phase 3 (test/IFEM/test_ifem_3p_3d.py runs them); P2 has the
+# immersed interface alone (below), but Robin and the hybrid are still refused with P2, so they are checked on P2 here.
 CUT_PHASE = {"robin": 1, "pg": 2, "both": 3}
 CUT_EXTRA = {"robin": "pOrder=2 qOrder=7", "pg": "", "both": "pOrder=2 qOrder=7"}
 
@@ -448,23 +542,6 @@ def test_cut_cell_features_stop_at_setup_in_3d(cut, tmp_path, monkeypatch):
     so, p, n, opts = _setup(cut, CUT_EXTRA[cut])
     with pytest.raises(NotImplementedError, match=r"2D only.*C44 phase {0}".format(CUT_PHASE[cut])):
         NumericalSolution.NS_base(so, [p], [n], so.sList, opts)
-
-
-def test_p2_immersed_stops_at_setup_in_3d(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    so, p, n, opts = _setup("ifem_plane", "pOrder=2")
-    with pytest.raises(NotImplementedError, match=r"2D only.*immersedBoundary with P2.*C44 phase 2"):
-        NumericalSolution.NS_base(so, [p], [n], so.sList, opts)
-
-
-def test_kernel_refuses_p2_immersed_in_3d(tmp_path, monkeypatch):
-    from proteus.kernels import ADR
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(ADR, "_requireSupportedDimension", lambda *a: None)
-    so, p, n, opts = _setup("ifem_plane", "pOrder=2")
-    with pytest.raises(RuntimeError, match=r"2D only.*immersedBoundary with P2.*C44 phase 2"):
-        ns = NumericalSolution.NS_base(so, [p], [n], so.sList, opts)
-        ns.calculateSolution("adr3d_cut")
 
 
 @pytest.mark.parametrize("cut", sorted(CUT_PHASE))

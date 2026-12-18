@@ -72,15 +72,11 @@ KNOWN_ISSUES = {
         "KNOWN DEFECT: P1 reproduces this piecewise-linear solution exactly "
         "(1.08e-14) but P2, whose space contains P1's, gives 6.37e-03 unless "
         "SCIFEM is enabled."),
-    "test12.0_p2": (
-        "Converges erratically at fine meshes, reaching rate 0.77 at refinement "
-        "5 and rate -2.22 at refinement 6 with SCIFEM on."),
     "test13.0_p1": (
-        "test=13.0 is not fully working yet: convergence is sub-optimal and the "
-        "saved values pin current behaviour rather than assert correctness."),
-    "test13.0_p1_scifem": "See test13.0_p1: test=13.0 is not fully working yet.",
-    "test13.0_p2": "See test13.0_p1: test=13.0 is not fully working yet.",
-    "test13.0_p2_scifem": "See test13.0_p1: test=13.0 is not fully working yet.",
+        "Without SCIFEM the nonconforming IFE space is not consistent for mua != mub: "
+        "this piecewise-linear solution is not reproduced (with SCIFEM it is, to "
+        "roundoff, since the one-sided term on the outer-boundary faces the line cuts)."),
+    "test13.0_p2": "See test13.0_p1: exact only with SCIFEM.",
 }
 
 # Tight enough that any change to the formulation shows up (a real change moves

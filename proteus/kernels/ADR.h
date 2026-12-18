@@ -639,9 +639,11 @@ namespace proteus
 		}
 
 		// The one-sided face correction on an element cut by both level sets (2D: P1 and P2, on the three edges; 3D: P1, on
-		// the four triangular faces). Masked root-adjacent faces leak boundary flux that H_s does not remove (ordinary hat
-		// functions vanish there; two-sided branches do not), so it is added back: on the faces Gamma_f cuts (those whose
-		// vertices carry both signs of phi_f), with the face quadrature and the boundary evaluation of the two-branch basis,
+		// the four triangular faces), and, with the immersed interface alone and SCIFEM on, on the outer-boundary faces of
+		// any element Gamma_f cuts (P1 and P2, 2D and 3D; see twoPhaseFaces).
+		// Masked root-adjacent faces leak boundary flux that H_s does not remove (ordinary hat functions vanish there;
+		// two-sided branches do not), so it is added back: on the faces Gamma_f cuts (those whose vertices carry both
+		// signs of phi_f), with the face quadrature and the boundary evaluation of the two-branch basis,
 		// each branch restricted to its piece of the face (its side of Gamma_f, and the solid side of Gamma_s -- or the
 		// fluid side, tcFluidMode) by a face moment-fit indicator, exact for integrands of degree <= nP_edge (flux * v:
 		// degree 1 for P1, 3 for P2). 2D: the edge-interval fit along the edge; 3D: the fits of the face regions
@@ -1343,8 +1345,9 @@ namespace proteus
 		}
 
 		// The cut-cell paths were written for triangles first; in 3D, P1 has them all (CutFEM, IFEM, SCIFEM, Robin and the
-		// hybrid triply-cut cells), P2 has the CutFEM solid only. assert() is compiled out (-DNDEBUG), so a path that is not
-		// written for tetrahedra would not stop, it would compute garbage: refuse it before any of it runs. The phase numbers
+		// hybrid triply-cut cells), P2 has the CutFEM solid and the two-sided IFEM interface, each alone. assert() is
+		// compiled out (-DNDEBUG), so a path that is not written for tetrahedra would not stop, it would compute garbage:
+		// refuse it before any of it runs. The phase numbers
 		// are the C44 plan's.
 		static void requireSupportedDimension(bool embedded, bool robin, bool immersed, double scifem_switch, double scifem_penalty, bool PG, double ghost_penalty, bool curved = false)
 		{
@@ -1379,10 +1382,8 @@ namespace proteus
 			// phase 3). P2 is not validated in 3D.
 			if (robin && pOrder != 1)
 				need("embeddedBoundary_robin with P2 (Robin condition on the cut solid surface)", 1);
-			// C44 phase 2, P1: the two-sided IFEM basis and the flux-jump lift on P1 tetrahedra
-			if (immersed && pOrder != 1)
-				need("immersedBoundary with P2 (the two-sided P2 basis on tetrahedra)", 2);
-			// SCIFEM on triangular faces of P1 tetrahedra is implemented (unfitted::faceCutWeights); P2 is refused above
+			// C44 phase 2: the two-sided IFEM basis, the jump lifts and SCIFEM on the triangular faces (unfitted::faceCutWeights,
+			// degree nP_edge) of P1 and P2 tetrahedra (P2: the closed-form basis of unfitted::IFEBasis; qOrder 8 gives fit degree 4)
 			(void)scifem_switch;
 			(void)scifem_penalty;
 			if (PG)
@@ -1508,11 +1509,15 @@ namespace proteus
 			prepareGeometry(args, curvedSolid);
 			// Coefficients.triplyCut_edgeFluidSide: take the fluid-side one-sided edge correction on
 			// triply-cut cells (flips the sign of the correction in residual and Jacobian).
-			const bool tcFluidMode = args.scalar<int>("triplyCut_edgeFluidSide");
+			// The immersed interface alone with SCIFEM: the one-sided face term on the outer-boundary faces Gamma_f cuts,
+			// the counterpart of SCIFEM's consistency term on faces with no neighbour (note 14). With no solid
+			// (phi_s > 0 everywhere) that is the published fluid-side, boundary-only term.
+			const bool twoPhaseFaces = immersedBoundary && !embeddedBoundary && immersedSCIFEM_switch != 0.0;
+			const bool tcFluidMode = twoPhaseFaces || args.scalar<int>("triplyCut_edgeFluidSide");
 			// Coefficients.triplyCut_edgeBoundaryOnly (use with SCIFEM on): keep the one-sided fluid-side
 			// correction only on root-adjacent edges that lie on the exterior boundary. Interior ones are then
 			// handled by SCIFEM's two-sided consistency term, which has no counterpart on an exterior edge.
-			const bool tcBoundaryOnly = args.scalar<int>("triplyCut_edgeBoundaryOnly");
+			const bool tcBoundaryOnly = twoPhaseFaces || args.scalar<int>("triplyCut_edgeBoundaryOnly");
 			const double tcSgn = tcFluidMode ? -1.0 : 1.0;
 			// what the face terms (triply-cut edge, ghost penalty, SCIFEM) read about the mesh: built once per call
 			const unfitted::FaceMesh fctx = makeFaceCtx(args);
@@ -1680,7 +1685,7 @@ namespace proteus
 				// to add back. Without this check TC_EDGE still fires there (icase_f==0 alone
 				// doesn't rule it out), injecting a real, nonzero correction from a "dead" element
 				// into whichever physical dofs it shares with genuinely active neighbors.
-				if (embeddedBoundary && immersedBoundary && (nSpace == 2 ? (pOrder == 1 || pOrder == 2) : pOrder == 1) && icase_f == 0
+				if ((embeddedBoundary ? (immersedBoundary && (nSpace == 2 || pOrder == 1)) : twoPhaseFaces) && icase_f == 0
 					&& icase_s != -1)
 				{
 					double r_tc[nDOF_trial_element] = {};
@@ -2480,11 +2485,15 @@ namespace proteus
 			//
 			// Coefficients.triplyCut_edgeFluidSide: take the fluid-side one-sided edge correction on
 			// triply-cut cells (flips the sign of the correction in residual and Jacobian).
-			const bool tcFluidMode = args.scalar<int>("triplyCut_edgeFluidSide");
+			// The immersed interface alone with SCIFEM: the one-sided face term on the outer-boundary faces Gamma_f cuts,
+			// the counterpart of SCIFEM's consistency term on faces with no neighbour (note 14). With no solid
+			// (phi_s > 0 everywhere) that is the published fluid-side, boundary-only term.
+			const bool twoPhaseFaces = immersedBoundary && !embeddedBoundary && immersedSCIFEM_switch != 0.0;
+			const bool tcFluidMode = twoPhaseFaces || args.scalar<int>("triplyCut_edgeFluidSide");
 			// Coefficients.triplyCut_edgeBoundaryOnly (use with SCIFEM on): keep the one-sided fluid-side
 			// correction only on root-adjacent edges that lie on the exterior boundary. Interior ones are then
 			// handled by SCIFEM's two-sided consistency term, which has no counterpart on an exterior edge.
-			const bool tcBoundaryOnly = args.scalar<int>("triplyCut_edgeBoundaryOnly");
+			const bool tcBoundaryOnly = twoPhaseFaces || args.scalar<int>("triplyCut_edgeBoundaryOnly");
 			const double tcSgn = tcFluidMode ? -1.0 : 1.0;
 			// what the face terms (triply-cut edge, ghost penalty, SCIFEM) read about the mesh: built once per call
 			const unfitted::FaceMesh fctx = makeFaceCtx(args);
@@ -2606,7 +2615,7 @@ namespace proteus
 				} // i
 				// Jacobian of the correction above: exact 3x3 block, linear in u_dof through
 				// the flux only. Same gate as the residual side, including the icase_s != -1 check.
-				if (embeddedBoundary && immersedBoundary && (nSpace == 2 ? (pOrder == 1 || pOrder == 2) : pOrder == 1) && icase_f == 0
+				if ((embeddedBoundary ? (immersedBoundary && (nSpace == 2 || pOrder == 1)) : twoPhaseFaces) && icase_f == 0
 					&& icase_s != -1)
 				{
 					double J_tc[nDOF_trial_element * nDOF_trial_element] = {};

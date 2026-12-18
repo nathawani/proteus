@@ -937,7 +937,7 @@ namespace proteus
       inline const double *compDf(proteus_index_t eN) const { return comp_DF_valid_[eN] ? &comp_df_q_[(std::size_t)comp_slot_[eN] * nQ] : nullptr; }
       // A face of this element lies on Gamma_f and separates A (the neighbour) from B (this element): the fit of that
       // face's fluid part at the quadrature points (faceOnGfTet), for the face's flux-jump load, which this element
-      // alone carries. Null elsewhere. 3D P1 only.
+      // alone carries. Null elsewhere. 3D only.
       inline const double *faceDf(proteus_index_t eN) const { return face_slot_[eN] >= 0 ? &face_df_q_[(std::size_t)face_slot_[eN] * nQ] : nullptr; }
       // amplitude of the flux-jump lift J*psi on a Gamma_f-cut cell: the per-cell J_f minus the flux jump the
       // solution-jump lift already carries (nonzero only when the solution jump varies over the cell); 0 elsewhere
@@ -1079,9 +1079,10 @@ namespace proteus
             }
             flux_lift_[slot_f_[eN]] = fluxLiftAmplitude(eN, in, phi_f, nodes);
           }
-          // --- a face on Gamma_f (3D P1): phi_f = 0 at the three vertices of face f, > 0 at vertex f (this element is B,
-          // GfF's edge == +1) and < 0 at the neighbour's vertex off the face. The face's flux-jump load goes here.
-          if constexpr (nSpace == 3 && pOrder == 1)
+          // --- a face on Gamma_f (3D P1 and P2): phi_f = 0 at the three vertices of face f, > 0 at vertex f (this element
+          // is B, GfF's edge == +1) and < 0 at the neighbour's vertex off the face. The face's flux-jump load goes here.
+          // Only vertex dofs and vertex positions are read (a P2 element numbers its 4 vertices first).
+          if constexpr (nSpace == 3 && (pOrder == 1 || pOrder == 2))
           {
             if (icase_f == 0 && gfF(eN).exact.edge == 1 && icase_s != -1)
             {

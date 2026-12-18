@@ -660,8 +660,9 @@ def _requireSupportedDimension(c, nSpace, pOrder=1):
 
     In 3D, P1 has every cut-cell path (CutFEM with Nitsche or Robin, the two-sided IFEM basis with SCIFEM and
     the jump lifts, and the hybrid triply-cut cells: composite fits and the face correction); P2 has the
-    embedded solid alone. ADR.h's asserts are compiled out (-DNDEBUG), so a path not written for tetrahedra
-    would compute garbage, not stop. The C++ kernel makes the same check
+    embedded solid alone, and the immersed interface alone (the two-sided P2 basis with SCIFEM and the jump
+    lifts). ADR.h's asserts are compiled out (-DNDEBUG), so a path not written for tetrahedra would compute
+    garbage, not stop. The C++ kernel makes the same check
     (ADR.h, requireSupportedDimension); this one fails at setup with the same message. The phase numbers
     are the C44 plan's (PROTEUS_CAMPAIGN_ROSTER.md).
     """
@@ -682,8 +683,6 @@ def _requireSupportedDimension(c, nSpace, pOrder=1):
     needs = []
     if c.embeddedBoundary_robin and pOrder != 1:
         needs.append(("embeddedBoundary_robin with P2 (Robin condition on the cut solid surface)", 1))
-    if c.immersedBoundary and pOrder != 1:
-        needs.append(("immersedBoundary with P2 (the two-sided P2 basis on tetrahedra)", 2))
     if c.PG:
         needs.append(("PG (Petrov-Galerkin test with the IFEM basis)", 2))
     if c.embeddedBoundary and c.immersedBoundary and pOrder != 1:

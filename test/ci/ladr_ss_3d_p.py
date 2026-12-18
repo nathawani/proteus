@@ -28,15 +28,18 @@ opts = Context.Options([
         "plane / plane_nogp are a planar solid boundary (Nitsche, with / without the ghost penalty); "
         "plane_curved / sphere_curved use the P2 level set as a quadric (embeddedBoundary_curved, P2 only, C44 phase 1b); "
         "ifem_plane (manufactured two-material solution across a plane), ifem_pwl (piecewise linear: in the "
-        "IFE space, so P1 reproduces it) and ifem_sphere (radial, curved interface) use the two-sided P1 "
+        "IFE space, so P1 reproduces it), ifem_pq (piecewise quadratic: in the P2 IFE space, with fluxJump / solJump), ifem_smooth (ifem_plane with a source "
+        "that does not jump: for the rates) and ifem_sphere (radial, curved interface) use the two-sided P1 "
         "IFEM basis, immersedBoundary alone (C44 phase 2); pg still stops, and robin and both stop with P2 "
         "(with P1 they run: the hybrid three-phase cases are test/ci/ladr_3p_3d_p.py)"),
     ("mua", 1.0, "diffusion on the phi_f < 0 side of an ifem_* case (the two-sided IFEM basis, C44 phase 2)"),
     ("mub", 10.0, "diffusion on the phi_f > 0 side of an ifem_* case"),
     ("scifem", 0.0, "immersedSCIFEM_switch of an ifem_* case: 1 adds the SCIFEM consistency terms on cut triangular faces"),
     ("scifemPenalty", 0.0, "immersedSCIFEM_penalty (interior penalty gamma, scaled by 1/h) of an ifem_* case"),
-    ("fluxJump", 0.0, "prescribed flux jump [mu du/dn] (phi_f < 0 to phi_f > 0) of ifem_plane"),
-    ("solJump", 0.0, "prescribed solution jump [u] = u(phi_f > 0 side) - u(phi_f < 0 side) of ifem_plane"),
+    ("fluxJump", 0.0, "prescribed flux jump [mu du/dn] (phi_f < 0 to phi_f > 0) of ifem_plane and ifem_pq"),
+    ("solJump", 0.0, "prescribed solution jump [u] = u(phi_f > 0 side) - u(phi_f < 0 side) of ifem_plane and ifem_pq"),
+    ("ifemD", 0.45, "offset d of the plane n.x = d of the ifem_plane / ifem_pwl / ifem_pq / ifem_smooth cases"),
+    ("ifemR", 0.3, "radius of the sphere of ifem_sphere (> 0.5: it cuts the faces of the cube)"),
     ("planeD", 0.37, "offset d of the plane n.x = d of the plane* cases (a small-cut stress moves it to within a hair of a vertex)"),
     ("sphereR", 0.3, "radius of the embedded sphere of the embedded / sphere_curved cases"),
     ("exact", "smooth", "manufactured solution: 'smooth' (sin*cos*exp) or 'quadratic' (in P2's space, so P2 must reproduce it)"),
@@ -123,8 +126,8 @@ def plane_sdf(x, t):
 # phi_f < 0 is mua, phi_f > 0 is mub; u is continuous and mu du/dn is continuous across Gamma_f.
 _in = numpy.array([1.0, 0.6, 0.3])
 _in /= numpy.linalg.norm(_in)
-_id = 0.45   # plane n.x = 0.45: not aligned with the mesh, and not through a vertex
-_ic = numpy.array([0.5, 0.5, 0.5]); _iR = 0.3
+_id = opts.ifemD   # plane n.x = d (0.45: not aligned with the mesh, and not through a vertex)
+_ic = numpy.array([0.5, 0.5, 0.5]); _iR = opts.ifemR
 
 def ifem_plane_sdf(x, t):
     return float(numpy.dot(_in, x[:3])) - _id, tuple(_in)
@@ -167,6 +170,23 @@ class IfemPlane(AnalyticalSolutions.SteadyState):
         mu = self.mua if ifem_plane_sdf(x, 0)[0] <= 0.0 else self.mub
         return mu*numpy.dot(self.a, self.a)*self.S(x) - self.lapq(x)
 
+class IfemSmooth(IfemPlane):
+    """IfemPlane with S = exp(k t1.x) sin(k t2.x), harmonic and constant along n (t1, t2 span the plane): the source
+    f = -lap q is then the same on both sides. ADR samples one f per point, so a source that jumps across Gamma_f is
+    not a polynomial on a cut element's branches and costs the moment fits their exactness; this case has none."""
+    k = 1.5
+    def __init__(self, mua, mub):
+        IfemPlane.__init__(self, mua, mub)
+        t1 = numpy.cross(_in, [0.0, 0.0, 1.0]); t1 /= numpy.linalg.norm(t1)
+        self.t1, self.t2 = t1, numpy.cross(_in, t1)
+    def S(self, x):
+        return math.exp(self.k*numpy.dot(self.t1, x[:3]))*math.sin(self.k*numpy.dot(self.t2, x[:3]))
+    def dS(self, x):
+        e, a = math.exp(self.k*numpy.dot(self.t1, x[:3])), self.k*numpy.dot(self.t2, x[:3])
+        return self.k*e*(math.sin(a)*self.t1 + math.cos(a)*self.t2)
+    def f(self, x):
+        return -self.lapq(x)
+
 class IfemPWL(AnalyticalSolutions.SteadyState):
     """u^pm = g0 + g.x + (c/mu^pm)(n.x - d), g.n = 0: lies in the P1 IFE space for the plane n.x = d."""
     g0, c = 0.3, 1.7
@@ -187,6 +207,46 @@ class IfemPWL(AnalyticalSolutions.SteadyState):
     def f(self, x):
         return 0.0
 
+class IfemPQ(AnalyticalSolutions.SteadyState):
+    """Piecewise quadratic in the P2 IFE space of the plane n.x = d (s = n.x - d):
+        u^pm = P(x) + (c + jf [on +]) s / mu^pm + e s^2 / mu^pm (+ [u] on +),
+    P a harmonic quadratic in the tangential directions only (dP/dn = d2P/dn2 = 0, lap P = 0, so f = -2e on both sides). Continuous up to the jump [u], flux jump
+    mu+ du+/dn - mu- du-/dn = jf, and mu+ d2u+/dn2 = mu- d2u-/dn2: the P2 basis and the lifts reproduce it."""
+    c, e = 1.7, -0.8
+    def __init__(self, mua, mub):
+        self.mua, self.mub = mua, mub
+        self.fj, self.sj = opts.fluxJump, opts.solJump
+        t1 = numpy.cross(_in, [0.0, 0.0, 1.0]); t1 /= numpy.linalg.norm(t1)
+        t2 = numpy.cross(_in, t1)
+        self.t1, self.t2 = t1, t2
+        self.g = 0.4 * t1 - 0.6 * t2
+        # traceless, so f = -2e is the same on both sides: ADR samples one f per point, and a source that jumps across
+        # Gamma_f is not a polynomial on a cut element's branches (the moment fits would not integrate it exactly)
+        self.A = 0.8 * (numpy.outer(t1, t1) - numpy.outer(t2, t2)) + 0.35 * (numpy.outer(t1, t2) + numpy.outer(t2, t1))
+    def P(self, x):
+        x = numpy.asarray(x[:3]); return 0.3 + numpy.dot(self.g, x) + x @ self.A @ x
+    def dP(self, x):
+        x = numpy.asarray(x[:3]); return self.g + 2.0 * self.A @ x
+    def branch(self, outer):
+        return (self.mub, self.fj, self.sj) if outer else (self.mua, 0.0, 0.0)
+    def u_branch(self, x, outer):
+        mu, fj, sj = self.branch(outer)
+        s = numpy.dot(_in, x[:3]) - _id
+        return self.P(x) + (self.c + fj) * s / mu + self.e * s * s / mu + sj
+    def du_branch(self, x, outer):
+        mu, fj, sj = self.branch(outer)
+        s = numpy.dot(_in, x[:3]) - _id
+        return self.dP(x) + ((self.c + fj) / mu + 2.0 * self.e * s / mu) * _in
+    def uOfX_inner(self, x): return self.u_branch(x, False)
+    def uOfX_outer(self, x): return self.u_branch(x, True)
+    def duOfX_inner(self, x): return self.du_branch(x, False)
+    def duOfX_outer(self, x): return self.du_branch(x, True)
+    def uOfX(self, x):
+        return self.u_branch(x, ifem_plane_sdf(x, 0)[0] > 0.0)
+    def f(self, x):
+        mu = self.branch(ifem_plane_sdf(x, 0)[0] > 0.0)[0]
+        return -(mu * 2.0 * numpy.trace(self.A) + 2.0 * self.e)
+
 class IfemSphere(AnalyticalSolutions.SteadyState):
     """u^- = rho^2/mua, u^+ = rho^2/mub + (1/mua - 1/mub) R^2: continuous at rho = R, mu du/drho = 2 rho on both sides."""
     def __init__(self, mua, mub):
@@ -204,7 +264,8 @@ class IfemSphere(AnalyticalSolutions.SteadyState):
     def f(self, x):
         return -6.0
 
-_ifem = {"ifem_plane": (IfemPlane, ifem_plane_sdf), "ifem_pwl": (IfemPWL, ifem_plane_sdf),
+_ifem = {"ifem_plane": (IfemPlane, ifem_plane_sdf), "ifem_pwl": (IfemPWL, ifem_plane_sdf), "ifem_pq": (IfemPQ, ifem_plane_sdf),
+         "ifem_smooth": (IfemSmooth, ifem_plane_sdf),
          "ifem_sphere": (IfemSphere, ifem_sphere_sdf)}
 if opts.cut in _ifem:
     bvec = numpy.zeros(3)
@@ -233,6 +294,12 @@ cutOptions = {"none": {},
                                  immersedBoundary_fluxJump=(lambda x, t: opts.fluxJump) if opts.fluxJump != 0.0 else None,
                                  immersedBoundary_solutionJump=(lambda x, t: opts.solJump) if opts.solJump != 0.0 else None),
               "ifem_pwl": dict(immersedBoundary=True, mua=opts.mua, mub=opts.mub, immersedBoundary_penalty=0.0),
+              "ifem_smooth": dict(immersedBoundary=True, mua=opts.mua, mub=opts.mub, immersedBoundary_penalty=0.0,
+                                  immersedBoundary_fluxJump=(lambda x, t: opts.fluxJump) if opts.fluxJump != 0.0 else None,
+                                  immersedBoundary_solutionJump=(lambda x, t: opts.solJump) if opts.solJump != 0.0 else None),
+              "ifem_pq": dict(immersedBoundary=True, mua=opts.mua, mub=opts.mub, immersedBoundary_penalty=0.0,
+                              immersedBoundary_fluxJump=(lambda x, t: opts.fluxJump) if opts.fluxJump != 0.0 else None,
+                              immersedBoundary_solutionJump=(lambda x, t: opts.solJump) if opts.solJump != 0.0 else None),
               "ifem_sphere": dict(immersedBoundary=True, mua=opts.mua, mub=opts.mub, immersedBoundary_penalty=0.0)}[opts.cut]
 if opts.cut in ("plane", "plane_nogp", "plane_curved"):
     cutOptions.update(embeddedBoundary_sdf=plane_sdf, embeddedBoundary_u=interface_u)
