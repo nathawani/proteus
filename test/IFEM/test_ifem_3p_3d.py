@@ -138,12 +138,14 @@ def test_the_mesh_has_triply_cut_tetrahedra(opts, name):
     "test=1.0 refinement=1 test1fluxJump=0.3 test1solutionJump=0.2",
     "test=1.0 refinement=0 solidShape='plane'",
     "test=1.0 refinement=0 solidShape='plane' test1fluxJump=0.3 test1solutionJump=0.2",
+    # a sphere the mesh does not resolve: on the 5^3 mesh the P1 solid is two small bumps around the nodes inside it, and
+    # the exact sphere's normal points against the cut's own on some of their faces (orienting by it lost exactness)
+    "test=1.0 refinement=0",
+    "test=1.0 refinement=0 mub=1000.0 test1fluxJump=0.3 test1solutionJump=0.2",
 ])
 def test_p1_reproduces_a_solution_in_the_ife_space(opts, ctx):
     """u is linear on each side, continuous up to [u] and with flux jump [mu du/dn]: in the P1 IFE space (with the lifts),
-    so the error is round-off. (With a sphere this needs the solid resolved: on the 5^3 mesh the sphere of radius 0.35 is
-    a few elements across and the error is ~1e-3, as the 2D method's is on its coarsest mesh; a planar solid is exact on
-    any mesh.)"""
+    so the error is round-off on any mesh, whether or not it resolves the solid."""
     lm, _ = solve(opts, ctx)
     e = errors(lm)
     assert e[0] < 1e-12 and e[1] < 1e-12, e

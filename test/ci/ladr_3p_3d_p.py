@@ -40,7 +40,8 @@ opts = Context.Options([
     ("nCells", 0, "if > 0, nnx = nCells + 1 (overrides refinement)"),
     ("paper", True, "use the manuscript's settings for the knobs left at None (see _knob_defaults)"),
     ("immersedSCIFEM_switch", None, "SCIFEM consistency terms on Gamma_f-cut faces [paper 1, else 0]"),
-    ("immersedSCIFEM_penalty", None, "SCIFEM interior penalty [0 for P1]"),
+    ("immersedSCIFEM_penalty", None, "SCIFEM interior penalty [paper 10, else 0]: in 3D, 0 is not coercive at high contrast "
+     "(mub/mua = 1000: J is indefinite near Gamma_f), so 3D does not take the 2D manuscript's 0 for P1"),
     ("embeddedPenalty", None, "Nitsche penalty on Gamma_s [10]"),
     ("embeddedGhostPenalty", None, "ghost penalty on the faces of Gamma_s-cut elements [paper 0.15, else 0.1]"),
     ("tcEdgeFluidSide", None, "triply-cut face correction from the fluid side [paper True]"),
@@ -76,7 +77,7 @@ if opts.pOrder != 1:
 _p = opts.pOrder
 _knob_defaults = {
     "immersedSCIFEM_switch":  (0.0,   1.0),
-    "immersedSCIFEM_penalty": (0.0,   0.0),
+    "immersedSCIFEM_penalty": (0.0,   10.0),   # the 2D manuscript uses 0; see the option
     "embeddedPenalty":        (10.0,  10.0),
     "embeddedGhostPenalty":   (0.1,   0.15),
     "tcEdgeFluidSide":        (False, True),

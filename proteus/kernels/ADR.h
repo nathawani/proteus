@@ -819,6 +819,7 @@ namespace proteus
 											 const bool embeddedBoundary,
 											 const double embeddedBoundary_penalty,
 											 proteus::pyarray<double> &embeddedBoundary_normal_q,
+											 const double *grad_phi_s,
 											 proteus::pyarray<double> &embeddedBoundary_u_q,
 											 proteus::pyarray<double> &embeddedBoundary_u_inner_q,
 											 proteus::pyarray<double> &embeddedBoundary_u_outer_q,
@@ -1041,11 +1042,14 @@ namespace proteus
 				const bool solidTerms = embeddedBoundary && (curvedSolid || (gf_s.exact.edge >= 0 && !gf_s.exact.corner));
 				if (embeddedBoundary)
 				{
-					// the unit normal of the planar Gamma_s fit, oriented by the level set's own normal (unused with the curved
-					// fit, which carries its normal in Dn_s)
+					// the unit normal of the planar Gamma_s fit, turned into the fluid: in 3D by the gradient of the P1 level set it
+					// cuts; in 2D by the exact level set's normal at the point, which keeps the published 2D results bit for bit
+					// although it flips a correct normal where the mesh does not resolve the solid (2D test 1.0 at refinement 1 is
+					// then 1.2e-7, not round-off; note 16, B8). Unused with the curved fit, which carries its normal in Dn_s.
 					double level_set_normal[nSpace] = {};
 					if (!curvedSolid)
-						unfitted::orientedNormal<nSpace>(gf_s.get_normal(), &embeddedBoundary_normal_q.data()[eN_k_3d], level_set_normal);
+						unfitted::orientedNormal<nSpace>(gf_s.get_normal(), nSpace == 3 ? grad_phi_s : &embeddedBoundary_normal_q.data()[eN_k_3d],
+														 level_set_normal);
 					if (solidTerms)
 					{
 						if (icase_f == 0)
@@ -1562,6 +1566,11 @@ namespace proteus
 					for (int I = 0; I < 3; I++)
 						element_nodes[i * 3 + I] = mesh_dof.data()[u_l2g.data()[eN_i] * 3 + I];
 				} // i
+				// The planar Gamma_s fit's normal is the direction of this gradient, which points into the fluid (phi_s > 0). The
+				// exact level set's normal at the quadrature point can point the other way when the mesh does not resolve the
+				// solid (a sphere smaller than the cells), and then flipped the normal of a correct cut.
+				double grad_phi_s[nSpace];
+				unfitted::p1Gradient<nSpace>(element_nodes, element_phi_s, grad_phi_s);
 				// how the two level sets cut this element, from the geometry (built once, see prepareGeometry)
 				const int icase_s = geom.icaseS(eN);
 				const int icase_f = geom.icaseF(eN);
@@ -1630,6 +1639,7 @@ namespace proteus
 										 embeddedBoundary,
 										 embeddedBoundary_penalty,
 										 embeddedBoundary_normal_q,
+										 grad_phi_s,
 										 embeddedBoundary_u_q,
 										 embeddedBoundary_u_inner_q,
 										 embeddedBoundary_u_outer_q,
@@ -2034,6 +2044,7 @@ namespace proteus
 											 const bool embeddedBoundary,
 											 const double embeddedBoundary_penalty,
 											 proteus::pyarray<double> &embeddedBoundary_normal_q,
+											 const double *grad_phi_s,
 											 proteus::pyarray<double> &embeddedBoundary_u_q,
 											 proteus::pyarray<double> &embeddedBoundary_u_inner_q,
 											 proteus::pyarray<double> &embeddedBoundary_u_outer_q,
@@ -2220,11 +2231,14 @@ namespace proteus
 				const bool solidTerms = embeddedBoundary && (curvedSolid || (gf_s.exact.edge >= 0 && !gf_s.exact.corner));
 				if (embeddedBoundary)
 				{
-					// the unit normal of the planar Gamma_s fit, oriented by the level set's own normal (unused with the curved
-					// fit, which carries its normal in Dn_s)
+					// the unit normal of the planar Gamma_s fit, turned into the fluid: in 3D by the gradient of the P1 level set it
+					// cuts; in 2D by the exact level set's normal at the point, which keeps the published 2D results bit for bit
+					// although it flips a correct normal where the mesh does not resolve the solid (2D test 1.0 at refinement 1 is
+					// then 1.2e-7, not round-off; note 16, B8). Unused with the curved fit, which carries its normal in Dn_s.
 					double level_set_normal[nSpace] = {};
 					if (!curvedSolid)
-						unfitted::orientedNormal<nSpace>(gf_s.get_normal(), &embeddedBoundary_normal_q.data()[eN_k_3d], level_set_normal);
+						unfitted::orientedNormal<nSpace>(gf_s.get_normal(), nSpace == 3 ? grad_phi_s : &embeddedBoundary_normal_q.data()[eN_k_3d],
+														 level_set_normal);
 					if (solidTerms)
 					{
 						if (icase_f == 0)
@@ -2526,6 +2540,11 @@ namespace proteus
 					for (int I = 0; I < 3; I++)
 						element_nodes[i * 3 + I] = mesh_dof.data()[u_l2g.data()[eN_i] * 3 + I];
 				} // i
+				// The planar Gamma_s fit's normal is the direction of this gradient, which points into the fluid (phi_s > 0). The
+				// exact level set's normal at the quadrature point can point the other way when the mesh does not resolve the
+				// solid (a sphere smaller than the cells), and then flipped the normal of a correct cut.
+				double grad_phi_s[nSpace];
+				unfitted::p1Gradient<nSpace>(element_nodes, element_phi_s, grad_phi_s);
 				// how the two level sets cut this element, from the geometry (built once, see prepareGeometry)
 				const int icase_s = geom.icaseS(eN);
 				const int icase_f = geom.icaseF(eN);
@@ -2581,6 +2600,7 @@ namespace proteus
 										 embeddedBoundary,
 										 embeddedBoundary_penalty,
 										 embeddedBoundary_normal_q,
+										 grad_phi_s,
 										 embeddedBoundary_u_q,
 										 embeddedBoundary_u_inner_q,
 										 embeddedBoundary_u_outer_q,

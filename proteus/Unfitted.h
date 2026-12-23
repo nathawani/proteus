@@ -763,8 +763,11 @@ namespace proteus
     }
 
     // The unit normal of a fitted cut with its sign fixed. The fit (Simplex::get_normal) gives the normal of the cut
-    // only up to the sign the node permutation leaves, so it is turned to agree with a reference normal at the same
-    // point: today the model's own level-set normal (ADR's embeddedBoundary_normal_q / immersedBoundary_normal_q).
+    // only up to the sign the node permutation leaves, so it is turned to agree with a reference direction: for Gamma_s in
+    // 3D the gradient of the P1 level set itself (the cut's own orientation, right on any mesh); otherwise the model's
+    // level-set normal at the point (embeddedBoundary_normal_q in 2D, immersedBoundary_normal_q). Only the sign of
+    // ref . fit is used: ref need not be a unit vector, and ref = 0 (an uncut cell, where the normal is not used) leaves
+    // the fit normal as it is.
     template <int nSpace>
     inline void orientedNormal(const double *fit_normal, const double *ref_normal, double *n)
     {
@@ -778,7 +781,6 @@ namespace proteus
         norm_exact += ref_normal[I] * ref_normal[I];
       }
       assert(std::fabs(1.0 - norm_cut) < 1.0e-8);
-      assert(std::fabs(1.0 - norm_exact) < 1.0e-8);
       (void)norm_cut;
       (void)norm_exact;
       if (sign < 0.0)
