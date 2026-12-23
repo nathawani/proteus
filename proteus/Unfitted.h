@@ -763,9 +763,9 @@ namespace proteus
     }
 
     // The unit normal of a fitted cut with its sign fixed. The fit (Simplex::get_normal) gives the normal of the cut
-    // only up to the sign the node permutation leaves, so it is turned to agree with a reference direction: for Gamma_s in
-    // 3D the gradient of the P1 level set itself (the cut's own orientation, right on any mesh); otherwise the model's
-    // level-set normal at the point (embeddedBoundary_normal_q in 2D, immersedBoundary_normal_q). Only the sign of
+    // only up to the sign the node permutation leaves, so it is turned to agree with a reference direction: for Gamma_s
+    // the gradient of the P1 level set itself (the cut's own orientation, right on any mesh); for Gamma_f the model's
+    // level-set normal at the point (immersedBoundary_normal_q). Only the sign of
     // ref . fit is used: ref need not be a unit vector, and ref = 0 (an uncut cell, where the normal is not used) leaves
     // the fit normal as it is.
     template <int nSpace>
